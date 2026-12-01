@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { PackageCheck, Check, ChevronDown } from "lucide-react";
 import { useStatusNames } from "@/lib/hooks/useSheets";
+import { useMeraStatuses, useMeraStatusesInUse } from "@/lib/hooks/useMera";
 import { cn } from "@/lib/utils";
 
 export function SheetStatusFilter({
@@ -33,11 +34,15 @@ export function SheetStatusFilter({
     );
   };
 
+  // Bộ lọc khớp cả status trên Mera (đơn mới không còn trên Sheet) → liệt kê thêm status của Mera
+  // mà danh sách của dora-1 chưa có: status cấu hình + status đang thực sự nằm trên đơn (gồm cả
+  // status hệ thống tự gán như "NO PRODUCT TYPE"). Mera lỗi/chưa cấu hình → chỉ còn danh sách cũ.
+  const meraConfigured = useMeraStatuses().data?.statuses ?? [];
+  const meraInUse = useMeraStatusesInUse().data?.statuses ?? [];
+  const names = [...new Set([...statuses, ...meraConfigured, ...meraInUse])];
+
   // Đảm bảo các status đang chọn nhưng không còn trong danh sách vẫn hiện để bỏ chọn được.
-  const rows = [
-    ...statuses,
-    ...selected.filter((s) => !statuses.includes(s)),
-  ];
+  const rows = [...names, ...selected.filter((s) => !names.includes(s))];
 
   return (
     <div ref={ref} className="relative">
