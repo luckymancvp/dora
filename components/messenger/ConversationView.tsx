@@ -206,6 +206,8 @@ export function ConversationView({
   const [aiOpen, setAiOpen] = useState(true);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiResult, setAiResult] = useState<AIResponse | null>(null);
+  // Lỗi gợi ý AI hiện inline trong panel (không dùng alert() — chặn người dùng).
+  const [aiError, setAiError] = useState<string | null>(null);
   const [aiGuide, setAiGuide] = useState("");
   const aiGuideRef = useRef<HTMLInputElement>(null);
 
@@ -233,6 +235,7 @@ export function ConversationView({
     const guide = aiGuide.trim();
     const queryKey = ["ai-suggestion", conversationId, guide] as const;
     setAiLoading(true);
+    setAiError(null);
     try {
       if (opts?.force) qc.removeQueries({ queryKey });
       const data = await qc.fetchQuery({
@@ -248,7 +251,14 @@ export function ConversationView({
       });
       setAiResult(data);
     } catch (err) {
-      alert(`Gợi ý AI thất bại: ${(err as Error).message}`);
+      const msg = (err as Error).message ?? "";
+      // Gemini hết quota (429) trả về message rất dài — rút gọn cho dễ đọc.
+      setAiError(
+        /\b429\b|quota|RESOURCE_EXHAUSTED/i.test(msg)
+          ? "AI tạm hết lượt (quota). Thử lại sau."
+          : "Không tạo được gợi ý AI. Thử lại sau.",
+      );
+      console.warn("[ai-suggestion]", msg);
     } finally {
       setAiLoading(false);
     }
@@ -420,6 +430,9 @@ export function ConversationView({
             <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-info">
               <Loader2 className="h-3.5 w-3.5 animate-spin" /> Đang tạo gợi ý…
             </p>
+          )}
+          {!aiLoading && aiError && (
+            <p className="mt-2 text-xs text-muted-foreground">{aiError}</p>
           )}
           {aiOptions.length > 0 ? (
             <div
