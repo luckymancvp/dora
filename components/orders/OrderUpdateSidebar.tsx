@@ -10,8 +10,8 @@ import type { OrderListItem } from "@/lib/types/etsy";
 
 /**
  * Sidebar trượt từ phải để CẬP NHẬT 1 ĐƠN.
- * Ưu tiên Google Sheet: resolve Sheet trước — có match → SheetReceiptEditor.
- * Sheet 0 match HOẶC Sheet lỗi → thử Mera (useResolveMeraOrder) — có đơn → MeraReceiptEditor.
+ * Resolve Sheet và Mera SONG SONG; hiển thị ưu tiên Sheet — có match → SheetReceiptEditor.
+ * Sheet 0 match HOẶC Sheet lỗi → dùng kết quả Mera — có đơn → MeraReceiptEditor.
  * Cả hai rỗng → thông báo không tìm thấy.
  */
 export function OrderUpdateSidebar({
@@ -24,15 +24,14 @@ export function OrderUpdateSidebar({
   const store = order.shopName;
   const receiptId = order.orderId;
 
-  // Bước 1: Sheet.
+  // Tra Sheet + Mera SONG SONG ngay khi mở (trước đây Mera chờ Sheet xong mới chạy
+  // → user chịu tổng 2 lần chờ). UI vẫn ưu tiên hiển thị Sheet khi có match;
+  // đánh đổi: tốn 1 request Mera thừa khi Sheet match.
   const sheet = useResolveSheetRow({ store, receiptId });
   const matches = sheet.data?.matches ?? [];
   const sheetHasMatch = matches.length > 0;
-  // Sheet đã xong (thành công 0 match) hoặc lỗi → mở nhánh Mera.
-  const tryMera = (sheet.isSuccess && matches.length === 0) || sheet.isError;
 
-  // Bước 2: Mera (chỉ fetch khi Sheet không match/lỗi).
-  const mera = useResolveMeraOrder({ store, receiptId, enabled: tryMera });
+  const mera = useResolveMeraOrder({ store, receiptId });
   const meraOrder = mera.data?.order ?? null;
 
   // Đóng bằng phím Esc.

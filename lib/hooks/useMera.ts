@@ -9,7 +9,8 @@ import type {
 } from "@/lib/types/mera";
 
 // ---- Resolve đơn trên Mera ----
-// Nhánh song song với useResolveSheetRow: chỉ fetch khi Sheet không match hoặc lỗi (enabled).
+// Nhánh SONG SONG THẬT với useResolveSheetRow (caller không gate enabled theo kết quả Sheet nữa)
+// → tổng thời gian chờ = max(Sheet, Mera) thay vì Sheet + Mera.
 // queryKey ["mera-order", receiptId] tách hẳn ["sheet-row", ...] → không double-fetch.
 export function useResolveMeraOrder(params: {
   store: string;
@@ -24,7 +25,9 @@ export function useResolveMeraOrder(params: {
       return jsonFetch<ResolveMeraOrderResponse>(`/api/mera/resolve?${qs.toString()}`);
     },
     enabled: enabled && Number.isFinite(receiptId),
-    staleTime: 30_000,
+    // 5s: đủ dedupe chuỗi mount cha→con (panel → MeraReceiptEditor cùng key),
+    // nhưng mở lại panel là refetch ngay — tránh kẹt dữ liệu cũ khi không reload page.
+    staleTime: 5_000,
     retry: false,
   });
 }
