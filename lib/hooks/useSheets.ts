@@ -150,7 +150,9 @@ export function useResolveSheetRow(params: {
       return jsonFetch<ResolveOrderResponse>(`/api/sheets/resolve?${qs.toString()}`);
     },
     enabled: enabled && Number.isFinite(receiptId),
-    staleTime: 30_000,
+    // 5s: đủ dedupe chuỗi mount cha→con (panel → SheetReceiptEditor cùng key),
+    // nhưng mở lại panel là refetch ngay — tránh kẹt dữ liệu cũ khi không reload page.
+    staleTime: 5_000,
     retry: false,
   });
 }

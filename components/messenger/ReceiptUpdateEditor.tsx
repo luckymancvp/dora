@@ -7,8 +7,8 @@ import { MeraReceiptEditor } from "@/components/messenger/MeraItemEditor";
 
 /**
  * Cập nhật 1 đơn (receipt) trong panel lịch sử hội thoại.
- * Cùng logic ưu tiên như OrderUpdateSidebar: resolve Sheet trước —
- * có match → SheetReceiptEditor; Sheet 0 match/lỗi → thử Mera → MeraReceiptEditor;
+ * Cùng logic ưu tiên như OrderUpdateSidebar: resolve Sheet và Mera SONG SONG —
+ * Sheet có match → SheetReceiptEditor; Sheet 0 match/lỗi → kết quả Mera → MeraReceiptEditor;
  * cả hai rỗng → thông báo không tìm thấy.
  */
 export function ReceiptUpdateEditor({
@@ -18,15 +18,13 @@ export function ReceiptUpdateEditor({
   store: string;
   receiptId: number;
 }) {
-  // Bước 1: Sheet. SheetReceiptEditor cũng dùng cùng queryKey ["sheet-row", receiptId, null]
-  // → TanStack dedupe, không double-fetch.
+  // Sheet + Mera chạy SONG SONG ngay khi mount (trước đây Mera chờ Sheet xong → chờ dồn 2 lần).
+  // SheetReceiptEditor cũng dùng cùng queryKey ["sheet-row", receiptId, null] → TanStack dedupe.
   const sheet = useResolveSheetRow({ store, receiptId });
   const matches = sheet.data?.matches ?? [];
   const sheetHasMatch = matches.length > 0;
-  const tryMera = (sheet.isSuccess && matches.length === 0) || sheet.isError;
 
-  // Bước 2: Mera (chỉ fetch khi Sheet không match/lỗi).
-  const mera = useResolveMeraOrder({ store, receiptId, enabled: tryMera });
+  const mera = useResolveMeraOrder({ store, receiptId });
   const meraOrder = mera.data?.order ?? null;
 
   if (sheet.isLoading) {

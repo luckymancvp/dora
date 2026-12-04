@@ -287,6 +287,15 @@ function normalizeColumns(rawColumns: unknown): MeraColumn[] {
 }
 
 /**
+ * Cache in-memory cấu hình cột theo projectId — cấu hình do admin Mera đặt, rất ít đổi,
+ * nhưng trước đây MỖI lần resolve đều tốn 1 round-trip nối tiếp. TTL 5 phút: admin đổi cột
+ * thì tối đa 5 phút sau dora-1 mới thấy. Chỉ cache kết quả THÀNH CÔNG (status 200);
+ * lỗi mạng/timeout fallback mặc định nhưng KHÔNG cache để lần sau thử lại.
+ */
+const columnsCache = new Map<string, { cols: MeraColumn[]; expires: number }>();
+const COLUMNS_CACHE_TTL_MS = 5 * 60_000;
+
+/**
  * Lấy cấu hình cột của 1 project qua fulfill proxy
  * `GET <origin>/api/v1/projects/:projectId/order-table-columns` (Bearer INTERNAL_API_KEY).
  * meraConfig() đã đưa base về origin (bỏ /api/v2) nên path v1 ghép thẳng là đúng (giống getMeraStatuses).
@@ -297,6 +306,9 @@ async function fetchMeraColumns(projectId: string, actorEmail: string): Promise<
   // Không có project_id (Mera không trả) → dùng mặc định, khỏi gọi API.
   if (!projectId) return MERA_DEFAULT_COLUMNS;
 
+  const hit = columnsCache.get(projectId);
+  if (hit && hit.expires > Date.now()) return hit.cols;
+
   try {
     const { status, data } = await meraFetch(
       `/api/v1/projects/${encodeURIComponent(projectId)}/order-table-columns`,
@@ -304,8 +316,10 @@ async function fetchMeraColumns(projectId: string, actorEmail: string): Promise<
     );
     if (status !== 200) return MERA_DEFAULT_COLUMNS;
     const cols = normalizeColumns(getPath(data, "columns"));
-    // Project chưa cấu hình → {"columns": []} → fallback mặc định.
-    return cols.length > 0 ? cols : MERA_DEFAULT_COLUMNS;
+    // Project chưa cấu hình → {"columns": []} → fallback mặc định (vẫn cache: 200 là trạng thái thật).
+    const resolved = cols.length > 0 ? cols : MERA_DEFAULT_COLUMNS;
+    columnsCache.set(projectId, { cols: resolved, expires: Date.now() + COLUMNS_CACHE_TTL_MS });
+    return resolved;
   } catch {
     // Lỗi/timeout khi fetch columns KHÔNG được kéo sập resolve — panel vẫn hiển thị field mặc định.
     return MERA_DEFAULT_COLUMNS;
@@ -356,9 +370,22 @@ export async function resolveMeraOrder(opts: {
   // Còn nhiều → lấy đơn mới nhất theo created_at.
   const chosen = candidates.reduce((a, b) => (createdAtMs(b) > createdAtMs(a) ? b : a));
 
-  // projectId cần đọc TRƯỚC để fetch columns; mapOrder cũng đọc lại (rẻ, giữ tách bạch).
+  // projectId/orderId đọc TRƯỚC từ payload thô; mapOrder cũng đọc lại (rẻ, giữ tách bạch).
   const projectId = firstString(chosen, ["project_id", "projectId", "project.id"]);
-  const columns = await fetchMeraColumns(projectId, opts.actorEmail);
+  const chosenOrderId = firstString(chosen, ["order_id"]);
+
+  // items lấy từ include_items; nếu rỗng (đơn cũ / API không kèm) → fallback gọi items riêng.
+  // Columns và items-fallback ĐỘC LẬP nhau → chạy song song (trước đây nối tiếp 2 round-trip).
+  const inlineItems = asArray(getPath(chosen, "items"));
+  const [columns, fallbackItems] = await Promise.all([
+    fetchMeraColumns(projectId, opts.actorEmail),
+    inlineItems.length === 0 && chosenOrderId
+      ? meraFetch(`/api/v2/orders/${encodeURIComponent(chosenOrderId)}/items`, {
+          actorEmail: opts.actorEmail,
+        }).then((r) => asArray(getPath(r.data, "items")))
+      : Promise.resolve([] as unknown[]),
+  ]);
+  const rawItems = inlineItems.length > 0 ? inlineItems : fallbackItems;
 
   // Tách fieldKey theo scope. Item-scope union với bộ field của form cố định (panel dora-1
   // hiển thị form như Sheet) để `values` luôn đủ field bất kể cấu hình cột admin.
@@ -371,16 +398,6 @@ export async function resolveMeraOrder(opts: {
   ];
 
   const order = mapOrder(chosen, orderFieldKeys);
-
-  // items lấy từ include_items; nếu rỗng (đơn cũ / API không kèm) → fallback gọi items riêng.
-  let rawItems = asArray(getPath(chosen, "items"));
-  if (rawItems.length === 0 && order.orderId) {
-    const { data: itemsData } = await meraFetch(
-      `/api/v2/orders/${encodeURIComponent(order.orderId)}/items`,
-      { actorEmail: opts.actorEmail },
-    );
-    rawItems = asArray(getPath(itemsData, "items"));
-  }
 
   return { order, items: rawItems.map((it) => mapItem(it, itemFieldKeys)), columns, reason: null };
 }
