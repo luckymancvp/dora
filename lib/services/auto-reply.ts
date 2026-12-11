@@ -75,6 +75,31 @@ export async function getRepliesForIncoming(incomingText: string): Promise<AutoR
 }
 
 /**
+ * Index token → rule cho các rule enabled (dùng bởi Scan auto reply để tra hàng loạt mà
+ * không query lại mỗi hội thoại). Cùng nguồn/thứ tự với getRepliesForIncoming: find
+ * enabled=true theo thứ tự tự nhiên (KHÔNG sort), token = normalized_triggers, rỗng thì
+ * tự chuẩn hoá từ trigger (doc cũ chưa có normalized_triggers).
+ * - Bỏ rule có reply rỗng (sau trim): khớp cũng không có gì để gửi.
+ * - First-wins khi 2 rule trùng token: giống dedupe `seen` của getRepliesForIncoming.
+ */
+export async function loadEnabledTriggerIndex(): Promise<Map<string, WithId<AutoReplyDoc>>> {
+  const coll = await getAutoRepliesCollection();
+  const index = new Map<string, WithId<AutoReplyDoc>>();
+  for await (const rule of coll.find({ enabled: true })) {
+    if (typeof rule.reply !== "string" || !rule.reply.trim()) continue;
+    const triggers =
+      Array.isArray(rule.normalized_triggers) && rule.normalized_triggers.length > 0
+        ? rule.normalized_triggers
+        : normalizeTriggersList(rule.trigger);
+    for (const t of triggers) {
+      if (!t || index.has(t)) continue;
+      index.set(t, rule);
+    }
+  }
+  return index;
+}
+
+/**
  * Mirror HasConflictingTrigger: có rule khác chứa 1 normalized token trùng không.
  * excludeId: bỏ qua khi cập nhật chính rule đó.
  */

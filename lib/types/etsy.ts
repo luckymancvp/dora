@@ -31,6 +31,11 @@ export interface ConversationDoc {
   /** Trạng thái đơn trên sheet (denormalized từ sheet_rows.values.Status). Dùng để lọc nhanh. */
   sheetStatuses?: string[];
   lastMessageDate: number;
+  /**
+   * Khoá ngắn hạn của "Scan auto reply" (lib/services/auto-reply-scan.ts): ai đang gửi bù cho
+   * tin hệ thống nào. Chặn 2 tab/2 người cùng gửi trùng; tự hết hạn để lần gửi lỗi được thử lại.
+   */
+  auto_reply_scan_claim?: { sys_date: number; at: Date; by: string };
   created_at: Date;
   updated_at: Date;
 }
