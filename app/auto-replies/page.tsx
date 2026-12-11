@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, Plus, Trash2, Loader2, Pencil, Check, X } from "lucide-react";
+import { AutoReplyScanPanel } from "@/components/auto-replies/AutoReplyScanPanel";
 
 interface Rule {
   _id: string;
@@ -146,6 +147,9 @@ export default function AutoRepliesPage() {
         hoá, bỏ dấu câu), hệ thống tự gửi nội dung trả lời tương ứng. Nhiều trigger ngăn cách
         bằng dấu chấm phẩy <code>;</code> (dấu phẩy được giữ nguyên trong câu).
       </p>
+
+      {/* Scan + gửi bù tin tự động bị sót */}
+      <AutoReplyScanPanel />
 
       {/* Form tạo mới */}
       <div className="mb-6 rounded-2xl border border-border p-4">

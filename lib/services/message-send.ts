@@ -28,6 +28,7 @@ export async function createOutgoingMessage(
   text: string,
   senderEmail: string,
   attachments: string[] = [],
+  options: { skipLearning?: boolean } = {},
 ): Promise<CreatedMessage> {
   const convColl = await getConversationsCollection();
   const msgColl = await getMessagesCollection();
@@ -71,13 +72,17 @@ export async function createOutgoingMessage(
   await msgColl.insertOne(doc);
 
   // GĐ3: vòng lặp học + đo lường acceptance (chạy nền, không chặn/không làm hỏng gửi).
-  void captureSentReply({
-    conversationId,
-    shopId: shopUserId,
-    shopName,
-    sentText: text,
-    senderEmail,
-  }).catch((e) => console.error("[send] captureSentReply:", (e as Error)?.message));
+  // skipLearning: tin tự động (vd gửi bù auto reply) không phải câu trả lời do nhân viên
+  // viết → không nạp vào AI learning kẻo làm lệch ví dụ/acceptance.
+  if (!options.skipLearning) {
+    void captureSentReply({
+      conversationId,
+      shopId: shopUserId,
+      shopName,
+      sentText: text,
+      senderEmail,
+    }).catch((e) => console.error("[send] captureSentReply:", (e as Error)?.message));
+  }
 
   // Đẩy tới extension. Không có browser → FAILED.
   let targeted: TargetPick | null = null;
