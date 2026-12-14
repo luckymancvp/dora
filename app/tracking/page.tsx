@@ -804,6 +804,21 @@ const JobCard = forwardRef<
     [job.orders, q],
   );
 
+  // Tích / bỏ tích hàng loạt — áp dụng cho các đơn đang hiển thị (theo ô tìm kiếm),
+  // bỏ qua đơn thiếu field (không thể add).
+  const setAllVisible = useCallback(
+    (checked: boolean) => {
+      setSelected((p) => {
+        const next = { ...p };
+        for (const o of ordersFiltered) {
+          if (missingFields(o).length === 0) next[o.order_id] = checked;
+        }
+        return next;
+      });
+    },
+    [ordersFiltered],
+  );
+
   return (
     <div className="space-y-3 rounded-2xl border border-border p-4">
       <div className="flex items-center justify-between">
@@ -963,14 +978,32 @@ const JobCard = forwardRef<
       {error && <p className="text-sm text-destructive">{error}</p>}
 
       {job.phase === "AWAIT_CONFIRM" && (
-        <button
-          onClick={confirmAdd}
-          disabled={confirming || selectedCount === 0}
-          className="flex items-center gap-1.5 rounded-full bg-primary px-4 py-2 text-sm font-semibold text-white hover:bg-primary/90 disabled:bg-input-strong"
-        >
-          {confirming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Truck className="h-4 w-4" />}
-          Xác nhận add ({selectedCount} đơn)
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={confirmAdd}
+            disabled={confirming || selectedCount === 0}
+            className="flex items-center gap-1.5 rounded-full bg-primary px-4 py-2 text-sm font-semibold text-white hover:bg-primary/90 disabled:bg-input-strong"
+          >
+            {confirming ? <Loader2 className="h-4 w-4 animate-spin" /> : <Truck className="h-4 w-4" />}
+            Xác nhận add ({selectedCount} đơn)
+          </button>
+          <button
+            type="button"
+            onClick={() => setAllVisible(true)}
+            disabled={confirming}
+            className="rounded-full border border-border px-4 py-2 text-sm font-medium hover:bg-secondary disabled:opacity-50"
+          >
+            {q ? "Tích tất cả đang lọc" : "Tích tất cả"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setAllVisible(false)}
+            disabled={confirming || selectedCount === 0}
+            className="rounded-full border border-border px-4 py-2 text-sm font-medium hover:bg-secondary disabled:opacity-50"
+          >
+            {q ? "Bỏ tích đang lọc" : "Clear"}
+          </button>
+        </div>
       )}
     </div>
   );
