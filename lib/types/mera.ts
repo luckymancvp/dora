@@ -225,14 +225,66 @@ export const MERA_FORM_FIELDS: readonly { label: string; fieldKey: string }[] = 
 ];
 
 /**
- * fieldKey item-scope mà server LUÔN resolve vào `item.values` (form cố định + tracking read-only),
+ * TOÀN BỘ field item-scope hiển thị trong popup "Sửa toàn bộ field" của item Mera (như popup Sheet).
+ * 6 field đầu giữ label trùng MERA_FORM_FIELDS để `FieldInput` giữ behavior (dropdown/preview).
+ * Sửa được = fieldKey ∈ MERA_EDITABLE_ITEM_FIELD_KEYS; còn lại hiển thị chỉ đọc.
+ * Server LUÔN resolve đủ các fieldKey này vào `item.values`.
+ */
+export const MERA_ITEM_ALL_FIELDS: readonly { label: string; fieldKey: string }[] = [
+  ...MERA_FORM_FIELDS,
+  { label: "Image",            fieldKey: "image_link" },
+  { label: "Product Name",     fieldKey: "product_name" },
+  { label: "Product Type",     fieldKey: "product_type" },
+  { label: "Material",         fieldKey: "material" },
+  { label: "Quantity",         fieldKey: "quantity" },
+  { label: "Price",            fieldKey: "price" },
+  { label: "Fulfillment Cost", fieldKey: "fulfillment_cost" },
+  { label: "FF Name By Day",   fieldKey: "ff_name_by_day" },
+  { label: "Provider",         fieldKey: "provider" },
+  { label: "Provider History", fieldKey: "provider_history" },
+  { label: "Designer",         fieldKey: "designer.name" },
+  { label: "Source Link",      fieldKey: "source_link" },
+  { label: "Tracking Code",    fieldKey: "tracking.code" },
+  { label: "Tracking Carrier", fieldKey: "tracking.carrier" },
+  { label: "Tracking URL",     fieldKey: "tracking.url" },
+  { label: "Shipping Name",    fieldKey: "shipping.name" },
+  { label: "Shipping Street",  fieldKey: "shipping.street" },
+  { label: "Shipping City",    fieldKey: "shipping.city" },
+  { label: "Shipping State",   fieldKey: "shipping.state" },
+  { label: "Shipping Zip",     fieldKey: "shipping.zip_code" },
+  { label: "Shipping Country", fieldKey: "shipping.country" },
+];
+
+/**
+ * TOÀN BỘ field order-scope hiển thị trong popup "Sửa toàn bộ field đơn" (nút trên header card Mera).
+ * Sửa được = fieldKey ∈ MERA_EDITABLE_ORDER_FIELD_KEYS; còn lại chỉ đọc.
+ * Server LUÔN resolve đủ các fieldKey này vào `order.values`.
+ */
+export const MERA_ORDER_ALL_FIELDS: readonly { label: string; fieldKey: string }[] = [
+  { label: "Order ID",         fieldKey: "order_id" },
+  { label: "Note đơn",         fieldKey: "note" },
+  { label: "Channel",          fieldKey: "channel" },
+  { label: "Store",            fieldKey: "store" },
+  { label: "Etsy Account",     fieldKey: "etsy_account" },
+  { label: "VAT/IOSS",         fieldKey: "vat_ioss" },
+  { label: "Export Count",     fieldKey: "export_count" },
+  { label: "Items Count",      fieldKey: "items_count" },
+  { label: "Order Date",       fieldKey: "order_date" },
+  { label: "Created At",       fieldKey: "created_at" },
+  { label: "Conversation ID",  fieldKey: "conversation_id" },
+  { label: "Customer Name",    fieldKey: "customer.name" },
+  { label: "Customer Email",   fieldKey: "customer.email" },
+  { label: "Subtotal",         fieldKey: "pricing.subtotal" },
+  { label: "Discount",         fieldKey: "pricing.discount" },
+  { label: "Total",            fieldKey: "pricing.total" },
+  { label: "Currency",         fieldKey: "pricing.currency" },
+];
+
+/**
+ * fieldKey item-scope mà server LUÔN resolve vào `item.values` (form cố định + popup sửa-tất-cả),
  * union với fieldKey từ cấu hình cột admin.
  */
-export const MERA_FORM_ITEM_FIELD_KEYS: readonly string[] = [
-  ...MERA_FORM_FIELDS.map((f) => f.fieldKey),
-  "tracking.code",
-  "tracking.url",
-];
+export const MERA_FORM_ITEM_FIELD_KEYS: readonly string[] = MERA_ITEM_ALL_FIELDS.map((f) => f.fieldKey);
 
 // ---- Fallback columns khi project chưa cấu hình (columns rỗng) ----
 

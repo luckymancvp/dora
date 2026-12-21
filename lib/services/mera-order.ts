@@ -7,6 +7,7 @@ import {
   MERA_EDITABLE_ITEM_FIELD_KEYS,
   MERA_EDITABLE_ORDER_FIELD_KEYS,
   MERA_FORM_ITEM_FIELD_KEYS,
+  MERA_ORDER_ALL_FIELDS,
   MERA_ORDER_SCOPE_FIELD_KEYS,
   type MeraColumn,
   type MeraOrderItem,
@@ -389,7 +390,13 @@ export async function resolveMeraOrder(opts: {
 
   // Tách fieldKey theo scope. Item-scope union với bộ field của form cố định (panel dora-1
   // hiển thị form như Sheet) để `values` luôn đủ field bất kể cấu hình cột admin.
-  const orderFieldKeys = columns.filter((c) => c.scope === "order").map((c) => c.fieldKey);
+  // Order-scope union toàn bộ field của popup "Sửa toàn bộ field đơn".
+  const orderFieldKeys = [
+    ...new Set([
+      ...columns.filter((c) => c.scope === "order").map((c) => c.fieldKey),
+      ...MERA_ORDER_ALL_FIELDS.map((f) => f.fieldKey),
+    ]),
+  ];
   const itemFieldKeys = [
     ...new Set([
       ...columns.filter((c) => c.scope === "item").map((c) => c.fieldKey),
