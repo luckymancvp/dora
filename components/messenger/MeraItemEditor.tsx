@@ -204,6 +204,8 @@ function MeraItemMatchEditor({
   // Tracking (chỉ đọc) — hiện khi Mera có dữ liệu, trống thì ẩn.
   const trackingCode = (item.values["tracking.code"] ?? "").trim();
   const trackingUrl = (item.values["tracking.url"] ?? "").trim();
+  // Provider (nhà fulfill, chỉ đọc) — badge cạnh mã tracking.
+  const provider = (item.values["provider"] ?? "").trim();
 
   const dirtyFields = MERA_FORM_FIELDS.filter(
     (f) => (draft[f.fieldKey] ?? "") !== (item.values[f.fieldKey] ?? ""),
@@ -260,21 +262,33 @@ function MeraItemMatchEditor({
 
       {open ? (
         <>
-          {trackingCode || trackingUrl ? (
-            <div className="mt-2 flex items-start gap-1.5 text-xs">
-              <span className="shrink-0 font-semibold text-foreground">Tracking:</span>
-              {trackingUrl ? (
-                <a
-                  href={trackingUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="break-all text-primary hover:underline"
+          {trackingCode || trackingUrl || provider ? (
+            <div className="mt-2 flex flex-wrap items-start gap-x-1.5 gap-y-1 text-xs">
+              {trackingCode || trackingUrl ? (
+                <>
+                  <span className="shrink-0 font-semibold text-foreground">Tracking:</span>
+                  {trackingUrl ? (
+                    <a
+                      href={trackingUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="break-all text-primary hover:underline"
+                    >
+                      {trackingCode || trackingUrl}
+                    </a>
+                  ) : (
+                    <CopyCode value={trackingCode} className="break-all text-muted-foreground" />
+                  )}
+                </>
+              ) : null}
+              {provider ? (
+                <span
+                  title="Provider"
+                  className="shrink-0 rounded-full bg-secondary px-2 py-0.5 text-[10px] font-semibold text-foreground"
                 >
-                  {trackingCode || trackingUrl}
-                </a>
-              ) : (
-                <CopyCode value={trackingCode} className="break-all text-muted-foreground" />
-              )}
+                  {provider}
+                </span>
+              ) : null}
             </div>
           ) : null}
 
