@@ -1,6 +1,7 @@
 import type { WithId } from "mongodb";
 import { getConversationsCollection } from "@/lib/db/collections";
 import type { ConversationDoc, TagStat } from "@/lib/types/etsy";
+import { getInactiveShopUserIds } from "@/lib/services/shop-settings";
 
 /** Lỗi nghiệp vụ tag (mang theo HTTP status để route trả đúng mã). */
 export class TagError extends Error {
@@ -47,9 +48,12 @@ export async function addTag(conversationId: number, tag: string): Promise<strin
 export async function getTagStats(shopIds?: number[]): Promise<TagStat[]> {
   const coll = await getConversationsCollection();
   const match: Record<string, unknown> = { tags: { $exists: true, $ne: [] } };
-  if (shopIds && shopIds.length > 0) {
-    match["user_data.user_id"] = { $in: shopIds };
-  }
+  // Gộp bộ lọc shop ($in) + shop inactive ($nin) trên cùng khoá; chỉ set khi có ít nhất 1 khoá.
+  const inactive = await getInactiveShopUserIds();
+  const shopCond: Record<string, number[]> = {};
+  if (shopIds && shopIds.length > 0) shopCond.$in = shopIds;
+  if (inactive.length > 0) shopCond.$nin = inactive;
+  if (Object.keys(shopCond).length > 0) match["user_data.user_id"] = shopCond;
 
   const rows = await coll
     .aggregate<{ _id: string; count: number }>([

@@ -139,6 +139,11 @@ const USER_PREFERENCE_INDEXES: IndexDef[] = [
   { keys: { email: 1 }, options: { name: "uq_email", unique: true } },
 ];
 
+const SHOP_SETTING_INDEXES: IndexDef[] = [
+  // 1 doc / shop — unique để 2 lần bật/tắt đồng thời (upsert) không sinh 2 doc cho cùng shop.
+  { keys: { shopUserId: 1 }, options: { name: "uq_shop_user_id", unique: true } },
+];
+
 const REPLY_EXAMPLE_INDEXES: IndexDef[] = [
   // Lọc theo shop + lấy ví dụ mới nhất (candidate cho cosine fallback).
   { keys: { shopId: 1, created_at: -1 }, options: { name: "idx_shop_created" } },
@@ -237,4 +242,5 @@ export async function ensureIndexes(db: Db): Promise<void> {
   await createIndexes(db, "reply_examples", REPLY_EXAMPLE_INDEXES);
   await createIndexes(db, "ai_suggestion_events", AI_EVENT_INDEXES);
   await createIndexes(db, "user_preferences", USER_PREFERENCE_INDEXES);
+  await createIndexes(db, "shop_settings", SHOP_SETTING_INDEXES);
 }
