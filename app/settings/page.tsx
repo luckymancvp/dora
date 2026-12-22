@@ -1,5 +1,6 @@
 import { SheetConfigManager } from "@/components/settings/SheetConfigManager";
 import { OrderStatusManager } from "@/components/settings/OrderStatusManager";
+import { ShopSettingsManager } from "@/components/settings/ShopSettingsManager";
 import { MobileMenuButton } from "@/components/sidebar";
 
 export default function SettingsPage() {
@@ -15,6 +16,7 @@ export default function SettingsPage() {
         </p>
         <SheetConfigManager />
         <OrderStatusManager />
+        <ShopSettingsManager />
       </div>
     </div>
   );

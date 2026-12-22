@@ -7,6 +7,7 @@ import type { TrackingJob } from "@/lib/types/tracking";
 import type { TrackingImportProfileDoc } from "@/lib/types/tracking-import";
 import type { CarrierRuleSetDoc } from "@/lib/types/carrier-rule";
 import type { UserPreferencesDoc } from "@/lib/types/user-preferences";
+import type { ShopSettingDoc } from "@/lib/types/shop-settings";
 import { ensureIndexes, ensureStoresIndexes } from "@/lib/db/indexes";
 
 // Lazy ensure index một lần cho mỗi process (cache global cho dev hot-reload).
@@ -142,6 +143,15 @@ export async function getCarrierRulesCollection(): Promise<Collection<CarrierRul
 export async function getUserPreferencesCollection(): Promise<Collection<UserPreferencesDoc>> {
   const db = await getDb();
   return db.collection<UserPreferencesDoc>("user_preferences");
+}
+
+/**
+ * Collection `shop_settings` (meta_local) — cấu hình shop CHUNG cả team, 1 doc / shop (unique shopUserId).
+ * Shop không có doc ⇒ active (mặc định), nên không cần seed.
+ */
+export async function getShopSettingsCollection(): Promise<Collection<ShopSettingDoc>> {
+  const db = await getDb();
+  return db.collection<ShopSettingDoc>("shop_settings");
 }
 
 /** Collection shop của dora (DB khác: dora-master). Dùng để lấy Etsy shop_id thật. */

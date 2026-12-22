@@ -5,6 +5,7 @@ import {
   getMessagesCollection,
 } from "@/lib/db/collections";
 import { getShops } from "@/lib/services/shop-read";
+import { getInactiveShopConversationIds, getInactiveShopUserIds } from "@/lib/services/shop-settings";
 import { mapConversation } from "@/lib/services/conversation-read";
 import { COMPLETED_LIST_LIMIT } from "@/lib/types/etsy";
 import type {
@@ -50,6 +51,8 @@ export interface AnalyticsOpts {
   from?: number | null; // unix giây
   to?: number | null; // unix giây
   shopIds?: number[];
+  /** Shop inactive cần loại (user_data.user_id $nin). Chỉ service tự điền — route KHÔNG đọc từ query. */
+  excludeShopIds?: number[];
 }
 
 /** Khoảng [from,to] trên lastMessageDate (unix giây). */
@@ -65,10 +68,18 @@ function buildBaseMatch(opts: AnalyticsOpts): Filter<ConversationDoc> {
   const m: Record<string, unknown> = {};
   const dc = dateClause(opts.from, opts.to);
   if (dc) m.lastMessageDate = dc;
-  if (opts.shopIds && opts.shopIds.length > 0) {
-    m["user_data.user_id"] = { $in: opts.shopIds };
-  }
+  // Gộp $in (bộ lọc shop) và $nin (shop inactive) trên CÙNG khoá để không ghi đè nhau.
+  // $nin vẫn khớp doc THIẾU user_data.user_id ⇒ dòng "Chưa xác định shop" giữ nguyên.
+  const cond: Record<string, unknown> = {};
+  if (opts.shopIds && opts.shopIds.length > 0) cond.$in = opts.shopIds;
+  if (opts.excludeShopIds && opts.excludeShopIds.length > 0) cond.$nin = opts.excludeShopIds;
+  if (Object.keys(cond).length > 0) m["user_data.user_id"] = cond;
   return m as Filter<ConversationDoc>;
+}
+
+/** Điền excludeShopIds = shop inactive (trang Cài đặt) — mọi số liệu dashboard bỏ các shop này. */
+async function withInactiveExcluded(opts: AnalyticsOpts): Promise<AnalyticsOpts> {
+  return { ...opts, excludeShopIds: await getInactiveShopUserIds() };
 }
 
 /**
@@ -195,6 +206,7 @@ function isValidShopId(v: unknown): v is number {
 
 /** Message Overview — tổng + breakdown theo shop + danh sách unread mỗi shop. */
 export async function getMessageOverview(opts: AnalyticsOpts): Promise<MessageOverviewResponse> {
+  opts = await withInactiveExcluded(opts);
   const base = buildBaseMatch(opts);
 
   const [counts, unreadConvs, shops] = await Promise.all([
@@ -304,6 +316,7 @@ async function getOrderCountsByShop(base: Filter<ConversationDoc>): Promise<Map<
 
 /** Phân tích shop — số hội thoại + số đơn mỗi shop (cho bar chart đa chỉ số). */
 export async function getShopAnalytics(opts: AnalyticsOpts): Promise<ShopAnalyticsResponse> {
+  opts = await withInactiveExcluded(opts);
   const base = buildBaseMatch(opts);
   const [counts, orderMap, shops] = await Promise.all([
     getShopCounts(base),
@@ -342,6 +355,10 @@ export async function getAgentPerformance(opts: AnalyticsOpts): Promise<AgentPer
     range.$lte = new Date(opts.to * 1000);
   }
   if (Object.keys(range).length > 0) match.created_at = range;
+  // messages không có shop id ⇒ loại shop inactive qua conversation_id của các shop đó.
+  // Không có shop inactive ⇒ [] (không query distinct), match y như cũ.
+  const ex = await getInactiveShopConversationIds();
+  if (ex.length) match.conversation_id = { $nin: ex };
 
   const rows = await coll
     .aggregate<{ _id: string; messageCount: number; conversationCount: number }>([
@@ -386,7 +403,12 @@ export async function getAiEffectiveness(opts: AnalyticsOpts): Promise<AiEffecti
   }
   if (Object.keys(range).length > 0) match.created_at = range;
   // events.shopId = shopUserId (= user_data.user_id) nên khớp bộ lọc shop của dashboard.
-  if (opts.shopIds && opts.shopIds.length > 0) match.shopId = { $in: opts.shopIds };
+  // Gộp bộ lọc shop ($in) + shop inactive ($nin) trên cùng khoá; chỉ set khi có ít nhất 1 khoá.
+  const inactive = await getInactiveShopUserIds();
+  const shopCond: Record<string, number[]> = {};
+  if (opts.shopIds && opts.shopIds.length > 0) shopCond.$in = opts.shopIds;
+  if (inactive.length > 0) shopCond.$nin = inactive;
+  if (Object.keys(shopCond).length > 0) match.shopId = shopCond;
 
   const rows = await events
     .aggregate<{ _id: string; withSuggestion: number; used: number }>([
@@ -416,6 +438,7 @@ export async function getAiEffectiveness(opts: AnalyticsOpts): Promise<AiEffecti
 
 /** Tags Overview — tổng + breakdown theo tag (gồm bucket "No Tag"). */
 export async function getTagsOverview(opts: AnalyticsOpts): Promise<TagsOverviewResponse> {
+  opts = await withInactiveExcluded(opts);
   const base = buildBaseMatch(opts);
   const coll = await getConversationsCollection();
 
@@ -533,6 +556,8 @@ export async function getCompletedConversations(
   opts: AnalyticsOpts,
   scope: CompletedScope,
 ): Promise<CompletedConversationsResponse> {
+  // Danh sách "Đã xong" phải cùng tập với số đếm (đã loại shop inactive).
+  opts = await withInactiveExcluded(opts);
   const coll = await getConversationsCollection();
   const filter = {
     $and: [buildBaseMatch(opts), scopeMatch(scope), COMPLETED_MATCH],

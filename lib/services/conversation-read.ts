@@ -13,6 +13,7 @@ import {
 } from "@/lib/services/etsy-utils";
 import { buildSearchClause } from "@/lib/services/search";
 import { getMeraStatusMatch } from "@/lib/services/mera-status-index";
+import { getInactiveShopUserIds } from "@/lib/services/shop-settings";
 
 // Projection: chỉ lấy subfield cần cho sidebar, TRÁNH kéo nguyên blob etsy
 // (buyer_info.receipt_history, coupons, detail.messages... rất nặng).
@@ -187,6 +188,11 @@ export async function getConversations(
   if (opts.shopIds && opts.shopIds.length > 0) {
     clauses.push({ "user_data.user_id": { $in: opts.shopIds } });
   }
+
+  // Ẩn shop inactive (trang Cài đặt) khỏi Inbox/Board. Nằm trong `clauses` nên áp cho cả
+  // filter lẫn filterNoCursor (total). $nin vẫn khớp hội thoại thiếu user_data.user_id.
+  const inactive = await getInactiveShopUserIds();
+  if (inactive.length) clauses.push({ "user_data.user_id": { $nin: inactive } });
 
   // Lọc theo tag: khớp bất kỳ tag nào được chọn.
   if (opts.tags && opts.tags.length > 0) {

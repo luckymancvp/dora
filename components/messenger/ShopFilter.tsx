@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Store, Check, ChevronDown } from "lucide-react";
-import { useShops } from "@/lib/hooks/useShops";
+import { useActiveShops } from "@/lib/hooks/useShops";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { initials } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -14,7 +14,7 @@ export function ShopFilter({
   selected: number[];
   onChange: (ids: number[]) => void;
 }) {
-  const { data: shops = [], isLoading } = useShops();
+  const { data: shops = [], isLoading } = useActiveShops();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
