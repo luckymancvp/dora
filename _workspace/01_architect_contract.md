@@ -1,144 +1,193 @@
-# 01 — Hợp đồng: Shop inactive (ẩn shop khỏi Dashboard + Inbox)
+# 01 — Architect contract: Mera panel hiển thị ĐƠN ĐẨY LẠI (reship)
 
-Ngày: 2026-12-21 · Trang: `app/settings/page.tsx` (bật/tắt), `app/page.tsx` (Dashboard), Inbox (`components/messenger/ConversationList.tsx` + `app/board/page.tsx`).
-DB: **`meta_local`** (collection mới `shop_settings` + đọc `conversations`/`messages`/`ai_suggestion_events`). Không chạm `dora-master`.
-Type contract: **`lib/types/shop-settings.ts` (ĐÃ VIẾT, `tsc --noEmit` sạch)**.
+Ngày: 2026-12-28. Phạm vi: CHỈ luồng resolve Mera (`/api/mera/resolve`) + panel `MeraReceiptEditor`.
+KHÔNG đụng hệ Sheet, KHÔNG đụng `getMeraOrderStatuses` (import tracking), KHÔNG đổi `/api/mera/update`.
 
-## 0. Quyết định chốt
+## 0. Dữ kiện (đã xác minh prod)
 
-| # | Quyết định |
-|---|---|
-| D1 | Định danh shop = `shopUserId` = `conversations.user_data.user_id` (= `ShopItem.userId`). Không dùng Etsy shop_id. |
-| D2 | Collection `shop_settings` (meta_local), 1 doc/shop, unique `shopUserId`. **Không có doc ⇒ active** (mặc định). Bật lại active KHÔNG xoá doc, chỉ `$set active:true` (giữ vết `updated_by`). Không cần migration/seed. |
-| D3 | Áp dụng CHUNG cả team. Quyền: repo KHÔNG có cơ chế admin/role (route settings hiện có — `app/api/order-statuses/*` — chỉ `requireEmail()`), nên **mọi user đăng nhập đều sửa được**, theo đúng convention đó. |
-| D4 | Lọc ở **tầng query server** bằng `{"user_data.user_id": {$nin: inactiveIds}}` (chỉ thêm khi `inactiveIds.length > 0`). `$nin` vẫn khớp doc THIẾU `user_data.user_id` ⇒ dòng "Chưa xác định shop" (UNKNOWN_SHOP_ID=0) và bucket unknown giữ nguyên hành vi cũ. Không lọc ở client. |
-| D5 | Helper server `getInactiveShopUserIds(): Promise<number[]>` — cache in-memory module-level, TTL `INACTIVE_SHOPS_CACHE_TTL_MS` (30s), gộp in-flight promise; `invalidateShopSettingsCache()` gọi trong PATCH. **Fail-open**: lỗi DB ⇒ `console.warn` + trả bản cache cũ nếu có, không thì `[]` (giống `getShops().catch(() => [])` trong analytics — dashboard không được chết vì bảng setting). Multi-instance: mỗi instance tự hết hạn sau ≤30s — chấp nhận. |
-| D6 | Năng suất nhân viên (`messages` không có shop id): loại theo `conversation_id $nin` danh sách `etsy.conversation_id` của shop inactive — helper `getInactiveShopConversationIds()` (cùng cache/TTL/invalidate với D5; `[]` ngay khi không có shop inactive, không query). Không thêm index mới. |
-| D7 | Hiệu quả AI (`ai_suggestion_events.shopId` = user_data.user_id): `shopId $nin inactiveIds`. User nói "mọi số liệu trên dashboard" ⇒ gồm panel này. |
-| D8 | `GET /api/shops` (không param) **giữ nguyên** — vẫn dùng bởi Orders, Tracking, cron fetch-orders, map tên shop trong ConversationList/ConversationView (ngoài phạm vi; map tên thừa 1 shop vô hại). Thêm query `?activeOnly=1` chỉ cho bộ lọc Shop của Inbox. `getShops()` KHÔNG đổi. |
-| D9 | Inbox = `getConversations` (danh sách + `total`, dùng bởi Inbox sidebar **và** `/board` — board phải khớp số Dashboard nên cũng bị lọc, đúng ý) + `getTagStats` (số đếm trong TagFilter). Repo không có endpoint "unread count" riêng; số chưa trả lời của Inbox = `total` của `getConversations(notReplied)` ⇒ đã phủ. KHÔNG lọc: detail/messages của 1 hội thoại mở trực tiếp (tab đã mở, mở từ trang Orders), auto-reply, orders, cron, extension sync. |
-| D10 | `lib/services/analytics.ts` có diff CHƯA COMMIT của user (bỏ `UNREAD_PER_BUCKET`, dòng ~28-32, 208, 466, 471). Backend chỉ được **Edit cục bộ, thêm dòng**; KHÔNG Write đè file, KHÔNG khôi phục `UNREAD_PER_BUCKET`. |
+`GET /api/v2/orders?q=4187445530&include_items=true` trả CẢ 2 đơn trong 1 lần gọi:
 
-## 1. Type contract — `lib/types/shop-settings.ts`
+| | order_id | reship_root | reship_of | reship_seq | reship_reason | item_key |
+|---|---|---|---|---|---|---|
+| gốc | `DANA-4187445530` | — | — | — | — | `DANA-4187445530-5233437362` |
+| reship | `DANA-4187445530-1` | `DANA-4187445530` | `DANA-4187445530` | 1 | `lỗi thiết kế` | `DANA-4187445530-1-5233437362` |
 
-| Type | Shape | Tầng dùng |
-|---|---|---|
-| `ShopSettingDoc` | `{ _id?: ObjectId; shopUserId: number; shopName: string; active: boolean; updated_by: string; created_at: Date; updated_at: Date }` | collections + service |
-| `ShopSettingDTO` | `ShopItem & { active: boolean; updatedBy: string \| null; updatedAt: string \| null /*ISO*/ }` — `ShopItem` = `{ userId; shopName; avatar; online }` từ `lib/types/etsy.ts` | service → route → hook → component |
-| `ShopSettingsListResponse` | `{ shops: ShopSettingDTO[] }` | GET |
-| `ShopSettingPatchBody` | `{ active: boolean }` | PATCH body |
-| `ShopSettingPatchResponse` | `{ shop: ShopSettingDTO }` | PATCH response |
-| `INACTIVE_SHOPS_CACHE_TTL_MS` | `30_000` | service cache |
+Mera model (`mera-shared/pkg/order/models.go` ~104-118): `reship_of/reship_root/reship_seq/reship_reason`
+SYSTEM-managed, `omitempty`, không patch được. Reship của reship vẫn đánh số theo root (DAC-1 → DAC-2,
+reship_root = DAC, reship_of = DAC-1). `ShipFamilyKey`: seq ≤ 4 chữ số.
 
-Không đổi type cũ nào. `AnalyticsOpts` (nội bộ `lib/services/analytics.ts`) thêm field tuỳ chọn `excludeShopIds?: number[]` — chỉ service tự điền, route KHÔNG đọc từ query.
+Lý do bug hiện tại: `resolveMeraOrder` lọc `orderId.endsWith("-<receipt>") || === receipt` →
+`DANA-4187445530-1` bị loại.
 
-## 2. Endpoints
+## 1. Type contract (ĐÃ SỬA `lib/types/mera.ts`)
 
-### 2.1 `GET /api/shop-settings` (mới — `app/api/shop-settings/route.ts`)
-- Auth: `requireEmail()` → 401 `{error:"unauthenticated"}`.
-- Response 200: `ShopSettingsListResponse`. Lỗi: `errorResponse(err, "GET /api/shop-settings")`.
-- Ngữ nghĩa: **hợp** của `getShops()` (shop có hội thoại 3 tháng) và MỌI doc `shop_settings` (kể cả shop đã hết hội thoại 3 tháng — vẫn phải hiện để bật lại).
-  - Shop trong getShops: `{...ShopItem, active: doc?.active ?? true, updatedBy: doc?.updated_by ?? null, updatedAt: doc?.updated_at?.toISOString() ?? null}`.
-  - Doc không có trong getShops: `{userId: doc.shopUserId, shopName: doc.shopName, avatar: "", online: false, active: doc.active, updatedBy, updatedAt}`.
-  - Sort cuối: online trước, rồi `shopName.localeCompare` (y như getShops). FE render nguyên thứ tự.
+Một type – bốn tầng: `resolveMeraOrder` → route `NextResponse.json(data)` (không đổi) →
+`useResolveMeraOrder` cast `ResolveMeraOrderResponse` (không đổi) → `MeraReceiptEditor`.
 
-### 2.2 `PATCH /api/shop-settings/:userId` (mới — `app/api/shop-settings/[userId]/route.ts`)
-- Auth: `requireEmail()` → 401.
-- Path `userId`: chỉ chấp nhận `/^\d+$/`, `Number.isSafeInteger`, `> 0`; sai → 400 `{error:"userId không hợp lệ"}`.
-- Body `ShopSettingPatchBody`: `typeof body.active !== "boolean"` → 400 `{error:"active phải là boolean"}`. JSON hỏng → 400.
-- Ghi: `updateOne({shopUserId}, {$set:{active, updated_by: email, updated_at: now, ...(shopName ? {shopName} : {})}, $setOnInsert:{shopUserId, created_at: now, ...(shopName ? {} : {shopName: ""})}}, {upsert:true})`. (Lưu ý không để cùng field ở cả `$set` và `$setOnInsert`.)
-  - `shopName` server tự tra: getShops item → `resolveShopNameByUserId(userId)` → giữ tên cũ trong doc.
-- Sau ghi: `invalidateShopSettingsCache()`.
-- Response 200: `ShopSettingPatchResponse` — `shop` dựng như 1 dòng của GET (avatar/online lấy từ `getShops().catch(() => [])`, không có thì `""`/`false`).
-- Idempotent: PATCH cùng giá trị 2 lần → 200 như nhau.
+### 1a. `MeraOrderSummary` — thêm 4 field BẮT BUỘC (không optional)
 
-### 2.3 `GET /api/shops?activeOnly=1` (sửa nhẹ — `app/api/shops/route.ts`)
-- Không param / param khác `"1"` ⇒ hành vi cũ y nguyên `{ shops: ShopItem[] }`.
-- `activeOnly=1` ⇒ cùng shape `{ shops: ShopItem[] }`, đã bỏ các `userId ∈ getInactiveShopUserIds()`.
+```ts
+reshipSeq: number;     // reship_seq; 0 = KHÔNG phải reship
+reshipRoot: string;    // reship_root; "" nếu không phải reship
+reshipOf: string;      // reship_of;   "" nếu không phải reship
+reshipReason: string;  // reship_reason; "" nếu không có
+```
 
-### 2.4 Endpoint có sẵn — chỉ đổi kết quả (không đổi shape/param)
-`/api/analytics/overview`, `/api/analytics/tags-overview`, `/api/analytics/agent-performance`, `/api/analytics/shops`, `/api/analytics/ai-effectiveness`, `/api/analytics/completed-conversations`, `/api/conversations`, `/api/conversations/tag-stats`. Route KHÔNG sửa — lọc nằm trong service.
+Chỉ `mapOrder` tạo `MeraOrderSummary` → điền ở đó là đủ cho resolve, update response, conflict `latest`.
 
-## 3. Task backend (`backend-engineer`)
+### 1b. Type mới `MeraReshipOrder`
 
-### B1. Collection + index
-- `lib/db/collections.ts`: thêm `getShopSettingsCollection(): Promise<Collection<ShopSettingDoc>>` → `getDb()` + `"shop_settings"` (đặt cạnh `getUserPreferencesCollection`, ~dòng 141-145). Import type từ `@/lib/types/shop-settings`.
-- `lib/db/indexes.ts`: thêm `SHOP_SETTING_INDEXES = [{ keys: { shopUserId: 1 }, options: { name: "uq_shop_user_id", unique: true } }]` và `await createIndexes(db, "shop_settings", SHOP_SETTING_INDEXES);` cuối `ensureIndexes` (sau dòng 239). Không thêm index nào khác.
+```ts
+export interface MeraReshipOrder {
+  order: MeraOrderSummary;   // order.reshipSeq >= 1
+  items: MeraOrderItem[];    // resolve cùng bộ itemFieldKeys với đơn gốc
+}
+```
 
-### B2. Service mới `lib/services/shop-settings.ts`
-- `getInactiveShopUserIds(): Promise<number[]>` — `find({active:false}, {projection:{shopUserId:1}})`, chỉ giữ số > 0; cache theo D5.
-- `getInactiveShopConversationIds(): Promise<number[]>` — D6: inactive rỗng ⇒ `[]`; ngược lại `conversations.distinct("etsy.conversation_id", {"user_data.user_id": {$in: inactive}})` lọc số hữu hạn; cache TTL như trên (invalidate chung).
-- `invalidateShopSettingsCache(): void` — xoá cả 2 cache.
-- `listShopSettings(): Promise<ShopSettingDTO[]>` — §2.1.
-- `setShopActive(userId: number, active: boolean, email: string): Promise<ShopSettingDTO>` — §2.2 (gồm invalidate).
-- Dùng `getShops`, `resolveShopNameByUserId` từ `lib/services/shop-read.ts` (KHÔNG sửa shop-read.ts).
+### 1c. `ResolveMeraOrderResponse` — thêm `reships`
 
-### B3. Route
-- `app/api/shop-settings/route.ts` (GET) và `app/api/shop-settings/[userId]/route.ts` (PATCH) — khuôn `app/api/order-statuses/route.ts` + `[id]/route.ts` (`requireEmail`, `errorResponse`, `ctx.params` là Promise).
-- `app/api/shops/route.ts` dòng 5-7: `GET(req: NextRequest)`, nếu `req.nextUrl.searchParams.get("activeOnly") === "1"` thì filter bằng `getInactiveShopUserIds()`.
+```ts
+export interface ResolveMeraOrderResponse {
+  order: MeraOrderSummary | null;   // ĐƠN GỐC (xem ngoại lệ 1d)
+  items: MeraOrderItem[];           // items đơn gốc
+  columns: MeraColumn[];
+  reason: MeraResolveReason;
+  reships: MeraReshipOrder[];       // MỚI — LUÔN là mảng; không gồm chính `order`
+}
+```
 
-### B4. Điểm lọc analytics — `lib/services/analytics.ts` (CHỈ Edit thêm, xem D10)
-| # | Vị trí (dòng hiện tại) | Thay đổi |
-|---|---|---|
-| A0 | `AnalyticsOpts` 47-51 | thêm `excludeShopIds?: number[];` |
-| A1 | helper mới (sau `buildBaseMatch`) | `async function withInactiveExcluded(opts: AnalyticsOpts): Promise<AnalyticsOpts>` → `{...opts, excludeShopIds: await getInactiveShopUserIds()}` |
-| A2 | `buildBaseMatch` 62-70 | dựng `cond: Record<string, unknown> = {}`; `shopIds` có ⇒ `cond.$in = shopIds`; `excludeShopIds` có ⇒ `cond.$nin = excludeShopIds`; `Object.keys(cond).length` ⇒ `m["user_data.user_id"] = cond`. Ảnh hưởng mọi nơi gọi base: `computeTotals`, `fetchUnreadConversations`, `getShopCounts`, `getOrderCountsByShop`, aggregate tag 425-452, `getCompletedConversations` 536. |
-| A3 | `getMessageOverview` 195-196 | đầu hàm `opts = await withInactiveExcluded(opts)` trước `buildBaseMatch`. (Tổng quan tin nhắn.) |
-| A4 | `getShopAnalytics` 304-305 | như A3. (Phân tích shop: hội thoại + số đơn.) |
-| A5 | `getTagsOverview` 416-417 | như A3. (Tổng quan theo tag — totals + từng tag + No Tag + danh sách unread.) |
-| A6 | `getCompletedConversations` 530-536 | như A3 (danh sách "Đã xong" phải cùng tập với số đếm). |
-| A7 | `getAgentPerformance` 330-342 | sau khi dựng `match`: `const ex = await getInactiveShopConversationIds(); if (ex.length) match.conversation_id = { $nin: ex };` (Năng suất nhân viên.) |
-| A8 | `getAiEffectiveness` 374-387 | thay gán `match.shopId` ở 387 bằng gộp `{ $in?: shopIds, $nin?: inactive }` (inactive = `getInactiveShopUserIds()`); chỉ set khi có ít nhất 1 khoá. |
+- `reships` sort `order.reshipSeq` tăng; hoà → `created_at` tăng.
+- Mọi nhánh return (not_configured / not_found / có đơn) PHẢI có `reships` (`[]` khi không có).
+- FE vẫn đọc `resolve.data?.reships ?? []` (phòng cache/response cũ trong lúc deploy).
 
-Không đổi: `getShops()` dùng để map tên (201, 309, 423, 546), `scopeMatch`, `COMPLETED_MATCH`, `UNTAGGED_MATCH`, `UNREAD_EXPR`.
+### 1d. Quyết định edge case: tìm thấy reship nhưng KHÔNG thấy đơn gốc
 
-### B5. Điểm lọc Inbox
-| # | File:dòng | Thay đổi |
-|---|---|---|
-| I1 | `lib/services/conversation-read.ts` 186-189 (`getConversations`, khối "Lọc theo shop") | thêm sau khối đó: `const inactive = await getInactiveShopUserIds(); if (inactive.length) clauses.push({ "user_data.user_id": { $nin: inactive } });` — clause nằm trong `clauses` nên áp cho cả `filter` lẫn `filterNoCursor` (`total`). Phủ Inbox sidebar + `/board` + search. |
-| I2 | `lib/services/tag.ts` 47-52 (`getTagStats`) | gộp vào `match["user_data.user_id"]`: `{ $in?: shopIds, $nin?: inactive }`, chỉ set khi có khoá. (Số đếm TagFilter.) |
-| I3 | `app/api/shops/route.ts` | §2.3 (`activeOnly=1`). |
+(vd đơn gốc đã `is_deleted`.) → **vẫn hiển thị**: `order` = reship có `reshipSeq` NHỎ NHẤT
+(`order.reshipSeq >= 1`), `items` = items của nó, `reships` = các reship còn lại, `reason: null`.
+Lý do: 3 consumer (`MeraReceiptEditor`, `OrderUpdateSidebar`, `ReceiptUpdateEditor`) gate theo
+`order !== null`; giữ nguyên cách gate → không phải sửa sidebar/receipt editor. FE nhận biết qua
+`order.reshipSeq > 0` để hiện badge ở header.
 
-Kiểm: `npx tsc --noEmit` sạch; `git diff lib/services/analytics.ts` chỉ có thêm dòng so với bản working-tree hiện tại (diff cũ của user còn nguyên).
+## 2. Task BACKEND (`backend-engineer`) — chỉ `lib/services/mera-order.ts`
 
-## 4. Task frontend (`frontend-engineer`)
+Route `app/api/mera/resolve/route.ts` KHÔNG đổi (đã `NextResponse.json(data)` nguyên khối).
 
-### F1. Hook mới `lib/hooks/useShopSettings.ts`
-- `useShopSettings()`: `useQuery({ queryKey: ["shop-settings"], queryFn: () => jsonFetch<ShopSettingsListResponse>("/api/shop-settings").then(d => d.shops) })` — `jsonFetch` từ `lib/hooks/useSheets.ts`. KHÔNG `refetchInterval` (không cần poll; online chỉ là thông tin phụ).
-- `useSetShopActive()`: `useMutation({ mutationFn: ({ userId, active }: { userId: number } & ShopSettingPatchBody) => jsonFetch<ShopSettingPatchResponse>(\`/api/shop-settings/${userId}\`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ active }) }) })`.
-- `onSuccess` invalidate (prefix): `["shop-settings"]`, `["analytics"]` (phủ overview/shops/agents/ai-effectiveness/tags/completed), `["conversations"]`, `["tag-stats"]`, `["shops"]` (phủ cả `["shops","active"]`).
-- Không merge `response.shop` vào cache (tránh lệch sort) — chỉ invalidate. Có thể dùng `response.shop` để toast.
+**B1. `mapOrder` (dòng ~231-245)** — thêm:
+```ts
+reshipSeq: asNumber(getPath(raw, "reship_seq")) ?? 0,
+reshipRoot: firstString(raw, ["reship_root"]),
+reshipOf: firstString(raw, ["reship_of"]),
+reshipReason: firstString(raw, ["reship_reason"]),
+```
+Nếu `reship_seq` thiếu nhưng order được nhận diện là reship bằng regex (B3) → caller ghi đè
+`reshipSeq` = số đuôi parse từ order_id (để sort/badge không ra 0). Làm ở resolve, không trong mapOrder
+(mapOrder không biết root).
 
-### F2. Hook bộ lọc shop chỉ-active — `lib/hooks/useShops.ts`
-- Thêm `useActiveShops()`: key `["shops", "active"]`, fetch `/api/shops?activeOnly=1`, cast `{ shops: ShopItem[] }`, cùng `refetchInterval: 15_000, staleTime: 10_000` như `useShops`. KHÔNG sửa `useShops()`.
-- `components/messenger/ShopFilter.tsx` dòng 17: `useShops()` → `useActiveShops()`. Không đổi `ConversationList.tsx`/`ConversationView.tsx` (vẫn `useShops()` để map tên), không đổi orders/tracking.
+**B2. Các return sớm (dòng 344, 360)** — thêm `reships: []`.
 
-### F3. Component `components/settings/ShopSettingsManager.tsx` + mount
-- `"use client"`. Khu tiêu đề "Shop" + mô tả ngắn: "Shop tắt (Inactive) sẽ không tính vào Dashboard và bị ẩn khỏi Inbox. Áp dụng cho cả team."
-- Mỗi dòng: avatar (`Avatar` + `initials`, khuôn `ShopFilter`), chấm online, `shopName || \`#${userId}\``, nhãn Active/Inactive, công tắc (repo chưa có `components/ui/switch` → tự làm `<button role="switch" aria-checked={active}>` bằng Tailwind; KHÔNG thêm dependency).
-- Đọc field: `userId`, `shopName`, `avatar`, `online`, `active` (tuỳ chọn hiển thị `updatedBy`/`updatedAt` dạng tooltip). Dòng inactive làm mờ nhẹ.
-- Disable công tắc của dòng đang mutate (`mutation.variables?.userId === userId && isPending`). Lỗi → hiện message (ApiError.message). Loading/empty state như `OrderStatusManager`.
-- Mount: `app/settings/page.tsx` — thêm `<ShopSettingsManager />` sau `<OrderStatusManager />` (dòng 17). Không đổi phần khác của trang.
+**B3. Nhận diện reship trong `resolveMeraOrder` (dòng ~352-372)**
 
-## 5. Bảng seam API ↔ UI (cho `qa-integration`)
+Gọi API giữ nguyên (1 lần `q=<receipt>&include_items=true&page_size=50`). Từ `orders` (đã loại
+`is_deleted === true`):
 
-| Luồng | Service trả | Route / param | Hook cast + key | Component đọc |
-|---|---|---|---|---|
-| Danh sách shop Cài đặt | `listShopSettings(): ShopSettingDTO[]` | `GET /api/shop-settings` → `{shops}` | `jsonFetch<ShopSettingsListResponse>` → `d.shops`; key `["shop-settings"]` | `ShopSettingsManager`: `userId, shopName, avatar, online, active, updatedBy?, updatedAt?` |
-| Bật/tắt | `setShopActive(userId, active, email): ShopSettingDTO` | `PATCH /api/shop-settings/:userId` body `{active:boolean}` → `{shop}`; 400/401 `{error}` | `jsonFetch<ShopSettingPatchResponse>`; onSuccess invalidate 5 prefix (F1) | công tắc gửi `{active: !row.active}` |
-| Bộ lọc shop Inbox | `getShops()` minus `getInactiveShopUserIds()` | `GET /api/shops?activeOnly=1` → `{shops: ShopItem[]}` | `useActiveShops` key `["shops","active"]` | `ShopFilter`: `userId, shopName, avatar, online` |
-| Danh sách Inbox/Board | `getConversations` + clause `$nin` | `GET /api/conversations` (param không đổi) | `useConversations` key `["conversations", filters]` | `ConversationList`, `/board` — `items`, `pages[0].total` |
-| Đếm tag Inbox | `getTagStats` + `$nin` | `GET /api/conversations/tag-stats?shopIds=` | `useTagStats` key `["tag-stats", shopIds]` | `TagFilter` |
-| Dashboard 5 panel + "Đã xong" | `getMessageOverview / getTagsOverview / getAgentPerformance / getShopAnalytics / getAiEffectiveness / getCompletedConversations` | `/api/analytics/*` (param không đổi) | key `["analytics", …]` | `MessageOverview, TagsOverview, AgentPerformance, ShopAnalytics, AiEffectiveness` |
+1. `roots` = như cũ: `orderId.endsWith("-"+receipt) || orderId === receipt`. Thu hẹp store + chọn mới
+   nhất NHƯ CŨ → `chosen`, `rootId = order_id(chosen)`.
+2. `isReshipOf(o, rootId)`:
+   - `o.order_id === rootId` → false.
+   - `reship_root` khác rỗng → `reship_root === rootId` (ưu tiên field hệ thống).
+   - `reship_root` rỗng → fallback regex `^<escapeRegExp(rootId)>-(\d{1,4})$` trên order_id.
+3. `reshipRaws` = orders thoả `isReshipOf`. KHÔNG lọc store (reship luôn copy store của gốc).
+4. **Không có root** (`roots` rỗng): tìm reship mồ côi theo receipt —
+   `rootIdOf(o)` = `reship_root` nếu có, else order_id bỏ đuôi `-\d{1,4}` (chỉ khi khớp regex).
+   Ứng viên = orders có `rootIdOf(o)` thoả `endsWith("-"+receipt) || === receipt` và `rootIdOf(o) !== order_id`.
+   Rỗng → `not_found` như cũ. Nhiều root khác nhau → thu hẹp theo store (normalizeStore) như cũ, rồi
+   chọn root của ứng viên `created_at` mới nhất; giữ các ứng viên cùng root đó. Sort seq tăng →
+   phần tử đầu thành `order` (primary), còn lại vào `reships` (xem 1d).
+5. `seqOf(o)` = `asNumber(reship_seq)` nếu > 0, else số đuôi regex, else 0. Sort `reshipRaws` theo
+   seqOf tăng, hoà → `createdAtMs` tăng.
 
-### Điểm QA phải kiểm
-1. Tắt 1 shop X → trong ≤ 1 lần refetch (client invalidate + server cache đã bị xoá trong PATCH): X biến mất khỏi `shopBreakdown`, `ShopAnalytics.items`, ShopFilter; `MessageOverview.totals` == `TagsOverview.totals` (cả 2 cùng base đã `$nin`).
-2. Số `/board` (notReplied, cùng from/to) == `MessageOverview.totals.unread` sau khi tắt X (cả 2 đều loại X).
-3. Dòng "Chưa xác định shop" (shopId 0) KHÔNG biến mất do `$nin` (doc thiếu `user_data.user_id` vẫn khớp).
-4. Trang Cài đặt vẫn hiện X với `active:false`; shop inactive không còn hội thoại 3 tháng vẫn hiện (từ doc). Bật lại → số quay về.
-5. `GET /api/shops` (không param) vẫn trả X (Orders/Tracking/cron không đổi).
-6. `buildBaseMatch` với `shopIds` + `excludeShopIds` cùng lúc ra `{ $in, $nin }` trên CÙNG khoá (không ghi đè nhau). Tương tự `getTagStats`, `getAiEffectiveness`.
-7. `getAgentPerformance`: không shop inactive ⇒ không query `distinct` thừa, `match` y như cũ.
-8. PATCH: `userId` "abc"/"0"/"-1"/"1e3" → 400; `active:"false"` (string) → 400; chưa login → 401.
-9. Diff `lib/services/analytics.ts` của user (bỏ `UNREAD_PER_BUCKET`) còn nguyên.
-10. Hook cast đúng tên type (`ShopSettingsListResponse`, `ShopSettingPatchResponse`); FE không đọc field ngoài `ShopSettingDTO`.
+Gợi ý: viết helper thuần `escapeRegExp`, `reshipSuffixSeq(orderId, rootId): number | null`.
+
+**B4. Items + columns song song (dòng ~378-389)**
+
+Gom MỌI đơn cần items (primary + từng reship) vào 1 `Promise.all` cùng với `fetchMeraColumns`:
+mỗi đơn: `items` inline (`getPath(o,"items")`) nếu không rỗng, else
+`GET /api/v2/orders/:orderId/items` → `asArray(getPath(r.data,"items"))`.
+Lỗi fallback items CỦA RESHIP không được kéo sập resolve → `.catch(() => [])` cho reship
+(đơn gốc giữ hành vi cũ: lỗi mạng ném `MeraApiError` như hiện tại).
+
+**B5. Map values (dòng ~394-409)**
+
+Dùng CHUNG `orderFieldKeys`/`itemFieldKeys` (tính từ columns của project đơn primary) cho cả reship.
+`reships = reshipRaws.map(r => ({ order: {...mapOrder(r, orderFieldKeys), reshipSeq: seqOf(r)}, items: rawItems.map(it => mapItem(it, itemFieldKeys)) }))`.
+Return `{ order, items, columns, reason: null, reships }`.
+
+**B6. KHÔNG sửa** `getMeraOrderStatuses` (dòng 449+), `updateMeraOrder`, `patchItem`, `patchOrder`.
+PATCH reship dùng chung `/api/mera/update` với orderId/orderVersion của reship — Mera xử lý như đơn thường.
+(Lưu ý: auto-split ở `patchItem` POST `/orders/<orderId>/split` với orderId do FE gửi → FE PHẢI gửi
+orderId của reship cho item reship, xem F3.)
+
+**Kiểm**: `npx tsc --noEmit` sạch; thử `GET /api/mera/resolve?store=...&receiptId=4187445530` → `reships.length === 1`,
+`reships[0].order.orderId === "DANA-4187445530-1"`, `reshipSeq 1`, `reshipReason "lỗi thiết kế"`,
+`reships[0].items[0].itemKey === "DANA-4187445530-1-5233437362"`.
+
+## 3. Task FRONTEND (`frontend-engineer`) — chỉ `components/messenger/MeraItemEditor.tsx`
+
+`lib/hooks/useMera.ts` KHÔNG đổi (queryKey `["mera-order", receiptId]`, cast `ResolveMeraOrderResponse`).
+`OrderUpdateSidebar.tsx` / `ReceiptUpdateEditor.tsx` KHÔNG đổi (chỉ đọc `data.order` và `data.reason` —
+đã kiểm: dòng 35/113 và 28/71; gate `order !== null` vẫn đúng nhờ quyết định 1d).
+
+**F1. `MeraReceiptEditor` (dòng ~362-365)** — đọc thêm
+`const reships = resolve.data?.reships ?? [];`. Import thêm `type MeraReshipOrder` nếu cần.
+
+**F2. Header đếm dòng (dòng ~392-394)** — hiển thị khi `items.length > 1 || reships.length > 0`:
+text = `[N dòng][ · ][M đẩy lại]`, trong đó phần "N dòng" chỉ khi `items.length > 1` (giữ hành vi cũ),
+phần "M đẩy lại" chỉ khi `reships.length > 0`. Ví dụ: 1 item + 1 reship → "1 đẩy lại";
+3 item + 2 reship → "3 dòng · 2 đẩy lại". (N chỉ đếm items đơn GỐC.)
+Nếu `order.reshipSeq > 0` (edge 1d): thêm badge nhỏ "ĐẨY LẠI #seq" cạnh `orderCode` ở header.
+
+**F3. Khối reship (sau danh sách item đơn gốc, trong `<div className="flex flex-col gap-2">` dòng ~435-449)**
+
+Mỗi `r` trong `reships` (đã sort sẵn, KHÔNG sort lại) render 1 khối, key `${r.order.orderId}-${r.order.version}`:
+- Hàng đầu: badge `ĐẨY LẠI #{r.order.reshipSeq}` (màu khác badge "Mera", vd warning) +
+  `<CopyCode value={r.order.orderId} …/>` + nút ⤢ (`Maximize2`) mở `MeraFieldsDialog` order-scope CỦA RESHIP.
+- Nếu `r.order.reshipReason` → 1 dòng `Lý do: {reshipReason}` (text-xs muted).
+- Danh sách `MeraItemMatchEditor` của `r.items`, **`order={r.order}`** (bắt buộc — để PATCH gửi đúng
+  `orderId`/`orderVersion` của reship và auto-split đúng đơn), key `${it.itemKey}-${it.version}`.
+- `r.items.length === 0` → "Đơn đẩy lại không có item nào."
+- Dialog order-scope reship: `title={r.order.orderId}`, `subtitle={"Mera · đơn đẩy lại #" + seq}`,
+  `fields=MERA_ORDER_ALL_FIELDS`, `values=r.order.values`, `editableKeys=MERA_EDITABLE_ORDER_FIELD_KEYS`,
+  `buildRequest = updates => ({ updates, orderId: r.order.orderId, orderVersion: r.order.version })`,
+  `onSaved={() => resolve.refetch()}`. State mở dialog: lưu `orderId` của reship đang mở
+  (`useState<string | null>`) hoặc tách component con `MeraReshipBlock` có state riêng — tuỳ FE, khuyến nghị
+  tách component con (giống `MeraItemMatchEditor`).
+- Các reship hiển thị cả khi `items.length === 0` ở đơn gốc (nhánh "Đơn không có item nào." vẫn hiện,
+  rồi tới khối reship).
+
+**F4. Không** thêm toggle ẩn/hiện, không thêm fetch, không đổi `MeraItemMatchEditor`/`MeraFieldsDialog`.
+
+**Kiểm**: `npx tsc --noEmit`, `npx eslint components/messenger/MeraItemEditor.tsx`.
+
+## 4. Bảng seam cho QA (`qa-integration`)
+
+| # | Luồng | Service trả | API | Hook / queryKey | Component đọc |
+|---|---|---|---|---|---|
+| S1 | danh sách reship | `reships: MeraReshipOrder[]` (mọi nhánh return) | `GET /api/mera/resolve?store&receiptId` → `json(data)` nguyên | `useResolveMeraOrder` · `["mera-order", receiptId]` · cast `ResolveMeraOrderResponse` | `MeraReceiptEditor`: `resolve.data?.reships ?? []` |
+| S2 | badge/seq | `order.reshipSeq` (number, 0 = gốc) | — | — | khối reship `r.order.reshipSeq`; header edge 1d `order.reshipSeq > 0` |
+| S3 | lý do | `order.reshipReason` ("" nếu không) | — | — | khối reship, ẩn khi "" |
+| S4 | PATCH item reship | — | `POST /api/mera/update` body `{updates,itemKey,itemVersion,orderId,orderVersion}` | `useUpdateMera` → invalidate `["mera-order"]` | `MeraItemMatchEditor` với `order={r.order}` → `orderId` = `<gốc>-<seq>`, `orderVersion` = version reship |
+| S5 | PATCH order reship | — | như S4, không itemKey | như S4 | `MeraFieldsDialog` order-scope reship: `buildRequest` dùng `r.order.orderId/version` |
+| S6 | values reship | `mapOrder/mapItem` cùng `orderFieldKeys/itemFieldKeys` với gốc | — | — | `MERA_FORM_FIELDS` / `MERA_ITEM_ALL_FIELDS` / `MERA_ORDER_ALL_FIELDS` đọc `values[fk]` |
+| S7 | gate hiển thị | `order` = gốc, hoặc reship seq nhỏ nhất khi mất gốc | — | — | `OrderUpdateSidebar` dòng 35/92, `ReceiptUpdateEditor` dòng 28/50 gate `order` — không đổi |
+
+### Điểm QA cần soi
+
+1. Mọi `return` của `resolveMeraOrder` có `reships` (grep `reason:` trong hàm).
+2. `MeraItemMatchEditor` của reship nhận `order={r.order}` — KHÔNG phải `order` gốc (lỗi copy-paste dễ gặp nhất; gửi sai → 409 version hoặc split nhầm đơn gốc).
+3. Nhận diện: `reship_root` có giá trị thì KHÔNG dùng regex; regex escape `rootId` (prefix có thể chứa ký tự đặc biệt, vd `#`); `\d{1,4}` neo `^…$`.
+4. Đơn gốc không bị lọt vào `reships`; reship không bị chọn làm `chosen` khi có gốc (filter `endsWith("-"+receipt)` vẫn loại `…-1`).
+5. Sort seq tăng; reship-of-reship (`reship_of` ≠ root) vẫn nằm trong `reships` vì `reship_root` = root.
+6. Lỗi fallback items reship → reship vẫn hiện với `items: []`, resolve không 5xx.
+7. Header đếm theo F2 (N chỉ đếm items gốc).
+8. `tsc` sạch: `MeraOrderSummary` thêm field bắt buộc — chỉ `mapOrder` tạo object này (đã grep).
+9. Prod mẫu: receipt `4187445530` → 1 reship `DANA-4187445530-1`, seq 1, lý do "lỗi thiết kế".

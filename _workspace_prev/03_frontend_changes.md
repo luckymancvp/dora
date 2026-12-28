@@ -1,63 +1,52 @@
-# 03 — Frontend: Scan auto reply
+# 03 — Frontend: Shop inactive
 
-Ngày: 2026-12-11 · Contract: `_workspace/01_architect_contract.md` §5 · Type: `lib/types/auto-reply-scan.ts` (không đổi).
+Ngày: 2026-12-21 · Contract: `_workspace/01_architect_contract.md` §4 (F1–F3) · Type: `lib/types/shop-settings.ts` (không đổi).
 
 ## File
 
-| File | Loại | Ghi chú |
-|---|---|---|
-| `lib/hooks/useAutoReplyScan.ts` | mới (F1) | `useAutoReplyScan()`; export `AUTO_REPLY_SCAN_QUERY_KEY = ["auto-replies","scan"]` |
-| `lib/hooks/useAutoReplyResend.ts` | mới (F2) | `useAutoReplyResend()` → `{ ...AutoReplyResendRunState, start(items), stop(), reset() }` |
-| `components/auto-replies/AutoReplyScanPanel.tsx` | mới (F3) | `"use client"` |
-| `components/ui/alert-dialog.tsx` | mới (phụ trợ) | shadcn AlertDialog style base-nova trên `@base-ui/react/alert-dialog` (dep có sẵn). Repo chưa có dialog trong `components/ui`; cần cho bước xác nhận (không dùng `window.confirm`). |
-| `app/auto-replies/page.tsx` | sửa (F4) | +1 import, chèn `<AutoReplyScanPanel />` giữa đoạn mô tả và form tạo mới. CRUD không đổi. |
+| File | Thay đổi |
+|---|---|
+| `lib/hooks/useShopSettings.ts` (mới) | `useShopSettings()`, `useSetShopActive()` |
+| `lib/hooks/useShops.ts` | thêm `useActiveShops()`; `useShops()` giữ nguyên |
+| `components/messenger/ShopFilter.tsx` | `useShops()` → `useActiveShops()` (chỉ import + 1 dòng) |
+| `components/settings/ShopSettingsManager.tsx` (mới) | khu "Shop" trên trang Cài đặt |
+| `app/settings/page.tsx` | import + `<ShopSettingsManager />` sau `<OrderStatusManager />` |
 
 ## Hook
 
-### `useAutoReplyScan()`
-- `useQuery({ queryKey: ["auto-replies","scan"], enabled: false, staleTime: 0, retry: false })`
-- `GET /api/auto-replies/scan` → `as AutoReplyScanResponse`. `!res.ok` → `throw new Error(body.error ?? "Lỗi <status>")`.
+| Hook | queryKey | Endpoint | Type cast | Tuỳ chọn |
+|---|---|---|---|---|
+| `useShopSettings` | `["shop-settings"]` | `GET /api/shop-settings` | `jsonFetch<ShopSettingsListResponse>` → `d.shops` (`ShopSettingDTO[]`) | không refetchInterval |
+| `useSetShopActive` | mutation | `PATCH /api/shop-settings/:userId` body `{active}` (`ShopSettingPatchBody`) | `jsonFetch<ShopSettingPatchResponse>` | onSuccess invalidate 5 prefix ↓; không merge cache |
+| `useActiveShops` | `["shops","active"]` | `GET /api/shops?activeOnly=1` | `{ shops: ShopItem[] }` | `refetchInterval 15_000`, `staleTime 10_000` (y `useShops`) |
 
-### `useAutoReplyResend()`
-- `start(items: AutoReplyScanItem[])`: tuần tự theo thứ tự `items` (server đã sắp systemMessageDate tăng dần).
-  - POST `/api/auto-replies/scan/send` body `AutoReplyResendRequest` `{ conversationId }` → `as AutoReplyResendResult`, switch `outcome`.
-  - `skipped` → state `skipped`, sang tin kế NGAY (không nghỉ).
-  - `failed` → state `failed`, dừng `send_failed` (detail = `reason`).
-  - `sent` → state `waiting`, poll `GET /v1/messages/status/{messageId}` mỗi `AUTO_REPLY_RESEND_POLL_MS` → `as MessageStatusSnapshot`:
-    - `status === "DONE"` hoặc **HTTP 404** → `done`, sent++.
-    - `FAILED` / `CANCELLED` → `failed`, dừng `message_failed` (detail = status).
-    - HTTP lỗi khác 404 / lỗi mạng → **không** coi là DONE, thử tiếp tới timeout (ghi vào detail).
-    - quá `AUTO_REPLY_RESEND_TIMEOUT_MS` → dừng `timeout` (state giữ `waiting` → UI "Chưa xác nhận").
-  - HTTP lỗi / lỗi mạng ở POST → state `failed`, dừng `http_error` (detail = `HTTP <status>: <error>`).
-  - Sau tin `done` → nghỉ `AUTO_REPLY_RESEND_GAP_MS` (bỏ qua nếu là tin cuối).
-  - Trả Promise state cuối (component dùng để toast).
-- `stop()`: cờ ref + đánh thức sleep đang chờ → dừng ngay khi đang nghỉ/poll; nếu đang chờ POST thì dừng ngay sau POST. Không huỷ tin đã tạo (state giữ `waiting`, `stoppedAt` = hội thoại đó).
-- Unmount → set cờ dừng, không setState nữa. Không fetch trong useEffect (effect chỉ để guard mount).
-- State thêm 1 field ngoài contract: `finished: boolean` (đi hết danh sách không dừng) — chỉ là state FE, không chạm shape API.
+### Prefix invalidate (đã đối chiếu key thực tế)
 
-## Field component đọc (cho QA so khớp)
+| Prefix | Key thực tế bị phủ | Nơi định nghĩa |
+|---|---|---|
+| `["shop-settings"]` | `["shop-settings"]` | `lib/hooks/useShopSettings.ts` |
+| `["analytics"]` | `["analytics","overview",f]`, `["analytics","shops",f]`, `["analytics","agents",f]`, `["analytics","ai-effectiveness",f]`, `["analytics","tags",f]`, `["analytics","completed",f,scope]` | `lib/hooks/useAnalytics.ts:35,43,51,60,69,77` (`completedConversationsKey`, dùng bằng `fetchQuery` ở `components/dashboard/useOpenCompleted.ts:39`) |
+| `["conversations"]` | `["conversations", filters]` (Inbox + `/board`) | `lib/hooks/useConversations.ts:41` |
+| `["tag-stats"]` | `["tag-stats", shopIds]` | `lib/hooks/useTags.ts:77` |
+| `["shops"]` | `["shops"]`, `["shops","active"]` | `lib/hooks/useShops.ts` |
 
-- `AutoReplyScanResponse`: `scannedAt`, `windowDays`, `total`, `truncated`, `byShop[].{shopName,count}`, `byRule[].{ruleId,ruleTrigger,count}`, `items[]`.
-- `AutoReplyScanItem`: `conversationId` (key, link `/messages/{id}` mở tab mới, body POST), `shopName` ("" → "Không rõ shop"), `systemMessage` (line-clamp-2), `systemMessageDate` (**×1000**, vi-VN), `matchedTrigger`, `ruleTrigger`, `failedAttempts` (>0 → badge "đã FAILED n lần"). Không đọc `ruleId`, `reply` của item.
-- `AutoReplyResendResult`: `outcome`; `messageId` (khi sent); `reason` (skipped → `skipReasonLabel`, failed → `failReasonLabel`).
-- `MessageStatusSnapshot`: `status`.
-- Map reason: `skipReasonLabel` phủ đủ 5 mã `AutoReplyResendSkipReason`, `failReasonLabel` phủ 2 mã `AutoReplyResendFailReason`, `stopReasonText` phủ 5 mã `AutoReplyResendStopReason`, `ItemStatus` phủ 6 `AutoReplyResendItemState` — tất cả switch có nhánh `never` (exhaustive, TS báo nếu union đổi).
+## Field component đọc
+
+- `ShopSettingsManager` (`ShopSettingDTO`): `userId`, `shopName`, `avatar`, `online`, `active`, `updatedBy`, `updatedAt` (2 field cuối chỉ làm tooltip `title` của dòng). Response PATCH: `shop.shopName`, `shop.userId`, `shop.active` (chỉ để toast).
+- `ShopFilter` (`ShopItem`): `userId`, `shopName`, `avatar`, `online` — không đổi.
 
 ## UI
 
-- Nút "Scan auto reply" (khoá khi đang scan/gửi; bấm = reset kết quả gửi cũ + refetch).
-- Nút "Gửi N tin" chỉ bật khi có items, không đang scan, không đang gửi → AlertDialog xác nhận ghi rõ số tin, gap ~3s, dừng khi lỗi, giữ trang mở.
-- Khi chạy: thanh tiến độ `index/items.length`, "đã gửi / bỏ qua", nút "Dừng" (→ "Đang dừng…"), trạng thái từng dòng.
-- Khi dừng: hộp lý do (đỏ nếu lỗi, xám nếu user dừng) + link hội thoại gây dừng; dòng đó tô nền đỏ nhạt. Xong hết: hộp xanh + toast.
-- Link hội thoại mở tab mới để không rời trang (rời trang = unmount = vòng gửi dừng).
+- Tiêu đề "Shop" + mô tả đúng chữ contract. Dòng: avatar + `initials` + chấm online (khuôn ShopFilter), `shopName || #userId`, nhãn Active/Inactive, công tắc `<button role="switch" aria-checked>` Tailwind (không thêm dependency). Dòng inactive mờ nhẹ.
+- Pending: chỉ disable + spinner dòng có `mutation.variables.userId === userId && isPending`.
+- Thành công → `toast.success("<tên>: Active|Inactive")`; lỗi → `toast.error("<tên>: <ApiError.message>")` (sonner, đã mount trong `components/providers.tsx`).
+- Query: loading "Đang tải…", lỗi hiện message, rỗng "Chưa có shop nào." (khuôn OrderStatusManager).
 
 ## Kiểm tra
 
-- `npx tsc --noEmit` → exit 0 (đã có cả file backend `app/api/auto-replies/scan/**`).
-- Repo không có `eslint.config.*` → không chạy được eslint.
-- KHÔNG chạy app / không gọi endpoint send.
+- `npx tsc --noEmit -p .` sạch (tại thời điểm chạy, kể cả file backend).
+- Repo không có `eslint.config.*` → không chạy lint.
 
 ## Lệch contract
 
-- Không lệch shape API. `start(items)` nhận items qua tham số (contract ghi "input items") thay vì tham số hook — tránh gán ref trong render.
-- Thêm `finished` vào state FE và `reset()`; thêm `components/ui/alert-dialog.tsx`.
+Không có. Type contract đủ cho FE, không cần field mới.

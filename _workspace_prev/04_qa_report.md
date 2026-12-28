@@ -1,83 +1,87 @@
-# 04 — QA tích hợp: Scan auto reply
+# 04 — QA tích hợp: Shop inactive
 
-Ngày: 2026-12-11 · Phạm vi: diff chưa commit trên `dev` (efec64a) · Phương pháp: skill `dora-integration-qa` (so khớp chéo 4 tầng theo bảng seam §6 của contract) + query Mongo CHỈ ĐỌC trên prod (không gọi endpoint send, không ghi DB).
+Ngày: 2026-12-21 · Phạm vi: contract `_workspace/01_architect_contract.md` §5 + `02_backend_changes.md` + `03_frontend_changes.md`.
+Kết luận: **KHÔNG có finding chặn merge.** Không sửa code. 6 finding không chặn (1 nên sửa, còn lại lưu ý) + danh sách đọc conversations ngoài phạm vi.
 
-## Kết quả kiểm chứng bằng thực thi
+## Kiểm chứng bằng thực thi
 
-| Kiểm | Kết quả |
+| Lệnh | Kết quả |
 |---|---|
-| `npx tsc --noEmit` | **exit 0** |
-| `npm run build` (Next 16.2.6, Turbopack) | **exit 1**: lỗi ở bước prerender `/_global-error` — `InvariantError: Expected workStore to be initialized. This is a bug in Next.js.` Chạy lại vẫn lỗi y hệt. **Có sẵn từ trước, không do tính năng này gây ra**: build HEAD sạch (efec64a, worktree riêng, cùng env) lỗi giống hệt. Bước compile + collect page data đều qua; `.next/server/app/api/auto-replies/scan/route.js` và `.../scan/send/route.js` có được tạo. Lưu ý: `next.config.mjs` có `ignoreBuildErrors: true` → bước kiểm type thật là tsc. |
-| Projection `findOne` của send (`$slice:-1` + các field inclusion) | Đọc thử 3 hội thoại trên prod: trả `{_id, etsy:{detail:{messages:[1 phần tử]}, user_data}, user_data}` ≈1 KB → đúng shape mà `evaluateLastMessage`/`toSnapshot` đọc. |
-| Kiểu dữ liệu prod | `lastMessageDate`: double/int (4 doc vắng); `last.create_date` của ứng viên: double; `messages.etsy.sender_id` (auto-sync): double; `user_data.user_id`/`etsy.user_data.user_id`: double → so sánh `===` trong S3-ii đúng kiểu. Doc auto-sync có `status:""` + `created_at` (0 doc thiếu `created_at`) → S3-ii có hiệu lực. |
-| Scan có bỏ sót so với send không | 0 hội thoại có `lastMessageDate < since` mà phần tử cuối là tin hệ thống có `create_date ≥ since` → bộ lọc `$match lastMessageDate` trước của scan không làm lệch với send. |
-| Unique | `conversations` có unique index trên `etsy.conversation_id` → `findOne` của send không chọn nhầm doc. |
-| Mongo read preference | URI không đặt `readPreference` → đọc từ primary → không có chuyện vừa insert xong mà poll ra 404 do replica trễ. |
+| `npx tsc --noEmit -p .` | EXIT 0 |
+| `npx tsc --noEmit -p . --incremental false` (chạy lại không cache) | EXIT 0 |
+| `npm run build` (Next 16.2.6 Turbopack, ~1 phút) | EXIT 0; có route `/api/shop-settings`, `/api/shop-settings/[userId]`, `/api/shops`. Lưu ý `next.config.mjs` có `ignoreBuildErrors: true` nên build không kiểm type — tsc ở trên mới là bước kiểm type. |
+| Probe Mongo CHỈ ĐỌC (`.env.local`, meta_local) | `user_data.user_id`: int 1990 / double 14 / missing 3 (không có string ⇒ `$nin` số khớp đúng). `count($nin [X]) + count(X) == total` (703+1304=2007). 3 doc thiếu `user_id` đều nằm trong `$nin` ⇒ dòng "Chưa xác định shop" giữ nguyên. `{$in:[X],$nin:[X]}` = 0 (shop chọn mà inactive ⇒ rỗng, đúng ý). `{$in:[Y],$nin:[X]}` = count(Y). `distinct(etsy.conversation_id)` trả `number` (Long được promote) ⇒ lọt qua filter `typeof === "number"`. `shop_settings` chưa tồn tại (index tạo lazy khi deploy). |
+| Kiểm cache cùng process | Bundle Turbopack: module `shop-settings` có cùng module id `576153` ở cả 6 chunk; `moduleCache` khai báo top-level ở `.next/server/chunks/[turbopack]_runtime.js:688` và mọi route `require` chung runtime ⇒ PATCH `invalidateShopSettingsCache()` có hiệu lực cho mọi route analytics/conversations trong CÙNG process. |
 
-## Bảng so khớp seam (4 tầng)
+Không gọi PATCH, không chạy `next start` (sẽ kích `ensureIndexes` = ghi lên DB thật).
 
-| Seam | Service (1) | Route (2) | Hook (3) | Component (4) | Kết luận |
+## So khớp 4 tầng
+
+| Seam | Service (1) | Route (2) | Hook (3) | Component (4) | Kết quả |
 |---|---|---|---|---|---|
-| Scan | `scanMissedAutoReplies(): Promise<AutoReplyScanResponse>` (`lib/services/auto-reply-scan.ts:197-323`) trả đủ 8 field top-level + 9 field item | `NextResponse.json(result)`, không bọc (`app/api/auto-replies/scan/route.ts:15-16`); 401/500 `{error}` | `as AutoReplyScanResponse`, key `["auto-replies","scan"]`, `enabled:false`, `!ok` → đọc `{error}` (`lib/hooks/useAutoReplyScan.ts:8-22`) | đọc `scannedAt, windowDays, total, truncated, byShop[].{shopName,count}, byRule[].{ruleId,ruleTrigger,count}, items[].{conversationId, shopName, systemMessage, systemMessageDate(×1000), matchedTrigger, ruleTrigger, failedAttempts}` | **KHỚP** — mọi field component đọc đều có trong service. `systemMessageDate` nhân 1000 (`AutoReplyScanPanel.tsx:109-110`). Không có query param nên queryKey tĩnh là đúng. |
-| Gửi 1 | `resendMissedAutoReply` → union 3 outcome (`auto-reply-scan.ts:330-398`) | body `{conversationId}` chỉ nhận số nguyên dương an toàn, chuỗi → 400 (`scan/send/route.ts:43-53`); 200 trả result trực tiếp | gửi `AutoReplyResendRequest`, `!ok` → `http_error`, cast `AutoReplyResendResult`, switch `outcome` (`useAutoReplyResend.ts:233-268`) | `outcome`, `messageId`, `reason` → `skipReasonLabel` (5/5), `failReasonLabel` (2/2), switch exhaustive có `never` | **KHỚP** |
-| Trạng thái | `getMessageStatus(id)` → `MessageDoc \| null`; id không phải ObjectId hợp lệ → null (`message-send.ts:125-134`) | `GET /v1/messages/status/:id`: null → 404 `{error:"not found"}`, có → `corsJson(msg)` = MessageDoc **không bọc**, `_id` hex, `status` (`app/v1/messages/status/[id]/route.ts:9-22`) | `as MessageStatusSnapshot`; `404` → done; `DONE` → done; `FAILED/CANCELLED` → dừng; lỗi HTTP khác/lỗi mạng → thử tiếp tới timeout (`useAutoReplyResend.ts:155-194`) | `status` | **KHỚP** — xem phân tích 404 bên dưới. |
-| Learning | `createOutgoingMessage(..., options = {})`; `captureSentReply` chỉ chạy khi `!options.skipLearning` (`message-send.ts:31,77-85`) | — | — | — | **KHỚP** — grep `skipLearning`: chỉ `auto-reply-scan.ts:377` truyền. 3 caller cũ gọi ≤4 tham số, không đổi: `app/api/conversations/[conversation_id]/messages/route.ts:62`, `app/api/machine/conversations/[conversation_id]/messages/route.ts:62`, `lib/services/incoming-actions.ts:88` → vẫn nạp learning như cũ. |
+| GET /api/shop-settings | `listShopSettings(): ShopSettingDTO[]` (`lib/services/shop-settings.ts:170`) — đủ 7 field qua `toDTO` (:145-156) | `{shops}` typed `ShopSettingsListResponse` (`app/api/shop-settings/route.ts:11`) | `jsonFetch<ShopSettingsListResponse>` → `d.shops`, key `["shop-settings"]` (`lib/hooks/useShopSettings.ts:16-18`) | `ShopSettingsManager` đọc `userId, shopName, avatar, online, active, updatedBy, updatedAt` — đều ⊂ DTO | Khớp |
+| PATCH /api/shop-settings/:userId | `setShopActive` (:202-237), `findOneAndUpdate` upsert (mongodb ^6.21 ⇒ trả doc trực tiếp), invalidate :235 | regex `/^\d+$/` + safe-int + >0 (`[userId]/route.ts:13-17`), body `typeof active === "boolean"` (:26), `requireEmail` trước mọi thứ | `jsonFetch<ShopSettingPatchResponse>`, body `{active} satisfies ShopSettingPatchBody` (:30-35) | gửi `{userId, active: !s.active}`; toast đọc `shop.shopName/userId/active` | Khớp. "abc"/"0"/"-1"/"1e3" ⇒ 400; `"false"` string ⇒ 400 |
+| GET /api/shops?activeOnly=1 | `getShops()` − `getInactiveShopUserIds()` | `searchParams.get("activeOnly") === "1"`; không param ⇒ nhánh cũ y nguyên (`app/api/shops/route.ts:10-17`) | `useActiveShops` gửi `?activeOnly=1`, key `["shops","active"]`, cast `{shops: ShopItem[]}` (`lib/hooks/useShops.ts:23-38`) | `ShopFilter` đọc `userId, shopName, avatar, online` | Khớp |
+| Inbox / Board list | `getConversations` clause `$nin` trong `clauses` (`conversation-read.ts:192-195`) ⇒ áp cả `filter` và `filterNoCursor` (`total`) | `/api/conversations` không đổi | key `["conversations", filters]` | `items`, `pages[0].total` | Khớp |
+| Đếm tag Inbox | `getTagStats` gộp `{$in?,$nin?}` cùng khoá (`tag.ts:51-56`) | không đổi | key `["tag-stats", shopIds]` | `TagFilter` | Khớp |
+| Dashboard | `withInactiveExcluded` ở overview :207, shops :317, tags :439, completed :558; `buildBaseMatch` gộp `$in/$nin` cùng khoá (:69-75); agents dùng `conversation_id $nin` chỉ khi có shop inactive (:358-359); AI gộp `shopId {$in?,$nin?}` (:404-409) | `parseAnalyticsParams` KHÔNG đọc `excludeShopIds` từ query (`analytics-params.ts:9-25`) | key `["analytics", …]` (`useAnalytics.ts:35-77`, `completedConversationsKey`) | 5 panel + "Đã xong" | Khớp |
 
-### 404 ⇒ DONE có an toàn không
-- Route chỉ trả 404 khi `getMessageStatus` trả null: (a) id không phải ObjectId hợp lệ, hoặc (b) doc không tồn tại. `messageId` FE poll luôn là `created.id` = `_id.toHexString()` do server tạo (`auto-reply-scan.ts:383,393`), lại được `encodeURIComponent` → (a) không xảy ra với luồng này.
-- Trong dora-1 chỉ có MỘT chỗ xoá doc `messages`: nhánh dedup DONE của `updateMessageStatus` (`message-send.ts:161-168`), đánh DONE bản auto-sync rồi xoá doc tạm. `message-sync.ts` upsert theo `etsy.conversation_message_id` (doc tạm mang `tmp-…` riêng) nên không đè/xoá doc tạm. Không có TTL index trên `messages` (đã đọc index prod).
-- `/v1/*` được middleware cho qua không cần session → không bị redirect `/login` thành 200 HTML.
-- Kết luận: 404 ⇒ DONE đúng với contract S6; không thấy đường nào khiến 404 báo DONE nhầm. Lỗi khác 404 không bị coi là DONE (`useAutoReplyResend.ts:169,178-181`).
+Điểm QA §5 của architect:
+1. Totals nhất quán: `MessageOverview.totals` (tổng shopBreakdown gồm dòng unknown) và `TagsOverview.totals` (`computeTotals`) cùng `base` đã `$nin` ⇒ bằng nhau (chỉ lệch thoáng qua nếu cache 30s hết hạn đúng giữa 2 request). OK.
+2. `/board` notReplied vs `totals.unread`: cả 2 cùng loại X. OK.
+3. "Chưa xác định shop": đã chứng minh bằng probe (3 doc thiếu `user_id` vẫn khớp `$nin`). OK.
+4. Trang Cài đặt hợp getShops + mọi doc (:184-193); bật lại chỉ `$set active:true`. OK.
+5. `/api/shops` không param giữ nguyên. OK.
+6. `$in` + `$nin` cùng khoá ở `buildBaseMatch`, `getTagStats`, `getAiEffectiveness`; không đặt `$nin` khi list rỗng. OK.
+7. `getInactiveShopConversationIds` trả `[]` trước khi query khi không có shop inactive (`shop-settings.ts:98`). OK.
+8. Validation PATCH. OK (đọc code; middleware `proxy.ts` redirect request chưa login về /login trước khi tới route — hành vi sẵn có, như mọi route khác).
+9. Diff chưa commit của user ở `analytics.ts` (bỏ `UNREAD_PER_BUCKET` ở hằng số + 3 chỗ dùng) còn nguyên, không bị khôi phục. OK.
+10. Hook cast đúng tên type, import từ `lib/types/shop-settings` (không nhân bản type). OK.
 
-### Scan và send dùng chung điều kiện
-- Cùng `evaluateLastMessage` (S1 a–c, `auto-reply-scan.ts:99-115`), `evaluateReplies` (S3, `:136-166`), `loadReplyProbes` (`:169-180`), `toSnapshot` (`:86-93`), `loadEnabledTriggerIndex`. Hai bộ lọc thô ở DB mà chỉ scan có (`lastMessageDate ≥ since`, `last.is_system_message:true`) chỉ thu hẹp, nên tập scan ⊆ tập send chấp nhận. Đã đo trên prod: 0 trường hợp lệch.
+Invalidate phía client (`useShopSettings.ts:36-42`): `["shop-settings"]`, `["analytics"]`, `["conversations"]`, `["tag-stats"]`, `["shops"]` — đối chiếu với mọi `queryKey` trong `lib/hooks` + `components`: phủ đủ key thực tế; không còn key nào của Dashboard/Inbox bị sót.
 
-### Auth / middleware / ranh giới client-server
-- 2 route mới: `auth()` → thiếu `session.user.email` → 401 `{error:"unauthenticated"}`, giống hệt `app/api/auto-replies/route.ts:11-14`.
-- `proxy.ts`: `/api/auto-replies/scan*` không nằm trong danh sách bỏ qua và không phải machineRoute → chưa đăng nhập thì bị redirect `/login` như mọi route auto-replies khác (xem L1).
-- `AutoReplyScanPanel.tsx`, 2 hook, `alert-dialog.tsx`, `app/auto-replies/page.tsx` đều có `"use client"`. Client chỉ import `@/lib/types/auto-reply-scan` (hằng + type; file này chỉ `import type` từ `lib/types/etsy`), `components/ui`, `@tanstack/react-query`, `sonner`, `lucide-react`. Không import `lib/services/*`, `mongodb` hay `@/auth`. `QueryClientProvider` + `Toaster` có ở `components/providers.tsx`.
+Cache server cùng process: invalidate xoá cả 2 cache + in-flight và tăng `cacheGeneration`, nên promise đã chạy TRƯỚC invalidate không ghi đè cache (`shop-settings.ts:46-52, 77, 114`). Request mới sau PATCH đọc lại DB ⇒ thấy ngay. OK.
 
-### An toàn gửi (double-click / StrictMode / Dừng)
-- Double-click nút xác nhận: `start()` đặt `runningRef.current = true` đồng bộ trước `await` đầu tiên (`useAutoReplyResend.ts:198-199`) → lần gọi thứ 2 trả `null`. An toàn.
-- React StrictMode: effect mount/cleanup chỉ bật/tắt `mountedRef`/`stopRef`; vòng gửi chỉ chạy từ click, không chạy trong effect → StrictMode không gây gửi đôi. `start()` reset `stopRef=false` nên cleanup giả của StrictMode không làm vòng mới dừng sai.
-- Bấm Dừng: đầu mỗi vòng lặp kiểm `stopRef` (`:226`) trước khi POST; `sleep` resolve ngay nếu đã dừng (`:139-141`); poll trả `stopped` (`:163,185`). Nếu đang chờ POST thì POST đó vẫn hoàn tất (tin có thể đã tạo) nhưng **không có POST nào mới** sau khi bấm Dừng. Đúng contract.
-- 2 tab / 2 người cùng lúc: **không có khoá phía server** → xem N1.
+## Finding (không chặn merge)
 
-## Finding
+### F1 — Nên sửa · Chạy nhiều instance (Vercel), Inbox có thể còn hiện shop vừa tắt
+- **Seam:** PATCH → cache server → `/api/conversations`.
+- **Tầng:** 1 (cache service) × 3 (hook không poll).
+- **Bằng chứng:** repo deploy Vercel (`vercel.json`); `invalidateShopSettingsCache()` chỉ chạy trong instance xử lý PATCH (`lib/services/shop-settings.ts:235`), instance khác giữ list cũ tới `INACTIVE_SHOPS_CACHE_TTL_MS = 30_000` (`lib/types/shop-settings.ts:52`). Client invalidate ngay sau PATCH (`useShopSettings.ts:38-41`) có thể rơi vào instance cũ ⇒ refetch vẫn ra dữ liệu cũ. Dashboard tự đúng lại sau ≤30s + poll 10s (`useAnalytics.ts:31`), ShopFilter sau ≤30s + poll 15s; nhưng `useConversations` KHÔNG có `refetchInterval` (`lib/hooks/useConversations.ts:39-45`) ⇒ danh sách Inbox chỉ đúng lại khi có event realtime / đổi filter / focus lại cửa sổ. Contract D5 đã chấp nhận độ trễ ≤30s giữa các instance, nhưng chưa tính tới việc Inbox không poll.
+- **Gợi ý sửa (chọn 1):** (a) hạ TTL xuống ~5s: query `shop_settings.find({active:false})` trên collection vài chục doc rất rẻ; hoặc (b) trong `onSuccess`, `setTimeout(() => invalidate(["conversations"], ["analytics"], ["shops"], ["tag-stats"]), INACTIVE_SHOPS_CACHE_TTL_MS + 1000)`.
+- **Mức:** nên sửa (UX); cần xác nhận nếu prod thật sự chạy 1 instance.
 
-### Chặn merge
-_Không có._
+### F2 — Lưu ý · Bấm 2 shop liên tiếp: mất toast + spinner của shop đầu
+- **Tầng:** 4. `components/settings/ShopSettingsManager.tsx:127-134` truyền `onSuccess/onError` theo từng lần `mutate`; TanStack chỉ gọi callback của lần `mutate` cuối nếu lần trước chưa xong. `pending` dựa vào `setActive.variables` (:158) cũng chỉ là lần cuối ⇒ công tắc dòng 1 bật lại trong khi request còn bay. Dữ liệu vẫn đúng (PATCH idempotent, invalidate vẫn chạy ở hook).
+- **Gợi ý:** chuyển toast vào `onSuccess/onError` của `useMutation` (nhận `variables`) và giữ `Set<userId>` đang pending (hoặc dùng `useMutationState`).
 
-### Nên sửa
+### F3 — Lưu ý · Shop đang được chọn trong ShopFilter rồi bị tắt
+- **Tầng:** 4. `components/messenger/ShopFilter.tsx:17` lấy list đã lọc, nhưng `selected` (state ở `ConversationList.tsx:111` / `BoardToolbar.tsx:207`) vẫn chứa id cũ: badge vẫn đếm 1, không có dòng để bỏ chọn, kết quả rỗng. Còn nút "Bỏ chọn tất cả" để gỡ. Task ghi "shop đã chọn mà inactive ⇒ rỗng là chấp nhận".
+- **Gợi ý (tuỳ chọn):** lọc `selected` theo danh sách active khi danh sách đổi.
 
-**N1 — Gửi đồng thời từ 2 tab hoặc 2 người cho cùng hội thoại có thể ra 2 tin (check-then-act không nguyên tử)**
-- Seam: Gửi 1 · tầng 1 (service).
-- Bằng chứng: `lib/services/auto-reply-scan.ts:370-378` đọc probes → `evaluateReplies` → `createOutgoingMessage`, và doc NEW chỉ xuất hiện ở `lib/services/message-send.ts:72` (`insertOne`) sau 1 `findOne` + có thể thêm `resolveShopNameByUserId`. Hai request cùng `conversationId` chạy chồng trong cửa sổ đó đều thấy "chưa trả lời" → cả hai đều tạo tin. Guard `runningRef` chỉ chặn trong 1 tab. Hai tab bấm Gửi gần như cùng lúc sẽ chạy cùng danh sách, cùng thứ tự và nhịp gần nhau (gap/poll 3s) → dễ đụng nhau lặp lại, không chỉ 1 lần.
-- Mức: nên sửa. Không chặn merge vì thường chỉ 1 người vận hành, và tab nào đến sau ≳0,3s sẽ thấy doc NEW rồi skip `already_replied`.
-- Gợi ý (là thay đổi thiết kế, chưa sửa): giành quyền gửi bằng một thao tác ghi nguyên tử trước `createOutgoingMessage`, ví dụ `conversations.updateOne({"etsy.conversation_id": id, "autoReplyScanClaim.sysDate": {$ne: sysDate}}, {$set: {autoReplyScanClaim: {sysDate, at, by}}})`, `matchedCount === 0` → skip `already_replied`. Hoặc dùng một collection khoá với `_id = "${id}:${sysDate}"` và coi lỗi duplicate key của `insertOne` là đã có người gửi. Cần chốt thêm field/collection ghi mới. Cách tạm: trên UI ghi rõ "chỉ chạy ở 1 tab".
+### F4 — Lưu ý · PATCH nhận userId không tồn tại
+- **Tầng:** 1/2. `setShopActive` (`lib/services/shop-settings.ts:202-213`) upsert với mọi số nguyên dương; `PATCH /api/shop-settings/999` tạo doc `shopName: ""`, hiện thành dòng `#999` trên trang Cài đặt. Chỉ user đã đăng nhập làm được; UI không gửi id lạ.
+- **Gợi ý:** nếu không có trong getShops và `resolveShopNameByUserId` rỗng và chưa có doc ⇒ 404.
 
-### Lưu ý / nit
+### F5 — Lưu ý · Chi phí `conversation_id $nin` cho Năng suất nhân viên
+- `getInactiveShopConversationIds` (`shop-settings.ts:110`) lấy MỌI hội thoại (không giới hạn thời gian) của shop inactive; danh sách lớn dần theo lịch sử (probe: 1 shop có 1304 id). Với hàng chục nghìn id thì `$nin` trong `getAgentPerformance` (`analytics.ts:358-359`) nặng dần. Hiện tại ổn.
+- **Gợi ý (sau này):** giới hạn bằng `lastMessageDate >= from` của filter dashboard, hoặc lưu shop id vào `messages`.
 
-**L1 — Hết session giữa chừng: nhánh 401 của route không bao giờ chạy, FE hiện lỗi parse JSON khó hiểu.** `proxy.ts` redirect mọi request chưa đăng nhập về `/login` trước khi vào route, nên `fetch` nhận HTML. Scan sẽ báo "Scan lỗi: Unexpected token '<'…" (`useAutoReplyScan.ts:21`). Send sẽ dừng `http_error` với cùng câu, nhưng vẫn **an toàn** vì vòng lặp dừng và không gửi thêm. Mọi route trong app đều có hành vi này, không riêng tính năng này. Có thể kiểm `res.redirected` hoặc `content-type` để báo "Phiên đăng nhập hết hạn". Tầng 3.
+### F6 — Lưu ý · Artifact build
+- `tsconfig.tsbuildinfo` đang modified (artifact của tsc incremental) — không nên đưa vào commit tính năng.
 
-**L2 — Rule có `reply` rỗng dùng chung token với rule khác: scan và luồng live xử lý khác nhau.** `loadEnabledTriggerIndex` bỏ rule reply rỗng TRƯỚC khi áp first-wins (`lib/services/auto-reply.ts:89` bỏ reply rỗng, `:95` first-wins), còn `getRepliesForIncoming` áp `seen` trước rồi `incoming-actions.ts:87` mới bỏ reply rỗng. Kết quả: live không gửi gì, scan lại gửi reply của rule thứ 2. Chỉ xảy ra với dữ liệu cũ vì `hasConflictingTrigger` đã chặn trùng token khi tạo/sửa, và route tạo trim reply. Tầng 1.
+## Nơi đọc conversations / events CHƯA lọc (ngoài phạm vi, chỉ báo)
+Theo D9, không thuộc Dashboard/Inbox:
+- `lib/services/auto-reply-scan.ts:201, 354` — quét/gửi lại auto-reply (shop inactive vẫn được quét).
+- `lib/services/ai/metrics.ts:41` — trang riêng `/ai-metrics` (`app/ai-metrics/page.tsx:40`), không phải panel Dashboard.
+- `lib/services/order-conversation.ts:91`, `conversation-detail.ts:198`, `message-read.ts:133` — Orders / mở 1 hội thoại trực tiếp (cố ý giữ).
+- `lib/services/shop-read.ts:175` `getShops()` — `/api/shops` không param (Orders/Tracking/cron, map tên) cố ý giữ.
+- Ghi (sync/send/note/tag/incoming-actions) — không liên quan.
 
-**L3 — Scan lại bị lỗi thì vẫn hiện danh sách cũ và vẫn bấm Gửi được.** TanStack giữ `data` cũ khi refetch lỗi, nên panel hiện cùng lúc "Scan lỗi" và danh sách cũ (`AutoReplyScanPanel.tsx:186-190,247-249`). Vẫn an toàn vì server kiểm lại từng hội thoại. Có thể khoá nút Gửi khi `scan.isError`. Tầng 4.
-
-**L4 — `sender_email` khác luồng live.** Gửi bù dùng `""` (S4, giống Go) còn auto-reply live dùng `"auto-reply"` (`incoming-actions.ts:88`). Hệ quả: trên khung chat, tin gửi bù hiện như shop tự gửi từ Etsy (`message-read.ts:105-110`) và không tính vào Agent Performance (`analytics.ts:335`), trong khi tin live hiện tên "auto-reply" và có tính. Đây là quyết định của contract, ghi lại để leader xác nhận.
-
-**L5 — Rời trang khi đang gửi thì toast "Đã dừng…" hiện ở trang mới.** Do `onConfirmSend` vẫn resolve sau unmount (`AutoReplyScanPanel.tsx:201-209`). Vô hại.
-
-**L6 — Tin kẹt NEW/SENDING mãi sẽ chặn scan cho hội thoại đó.** S3-i tính NEW/SENDING là đã trả lời (`auto-reply-scan.ts:43,147-149`), nên nếu extension claim mà không bao giờ báo lại thì hội thoại không bao giờ được gửi bù. Đúng thiết kế, chỉ ghi lại.
-
-**L7 — `npm run build` đang lỗi ở `/_global-error`, có sẵn từ trước** (xem bảng đầu). Cần xử lý riêng (thường do phiên bản Next/React hoặc môi trường) trước khi deploy, nếu Vercel cũng lỗi.
+Không thấy endpoint "unread count"/badge riêng nào khác trong Dashboard/Inbox: mọi UI Inbox/Board đi qua `/api/conversations` + `/api/conversations/tag-stats`, Dashboard qua 6 route `/api/analytics/*` — đều đã lọc.
 
 ## Đã sửa
-_Không sửa code._ Không có bug nhỏ rõ ràng ở seam nào cần sửa tại chỗ. N1 là thay đổi thiết kế.
+Không. Không có finding chặn merge.
 
-## Sự cố môi trường trong lúc QA (đã khắc phục)
-Để so build với HEAD, tôi tạo git worktree tạm `.qa_head_wt` và trỏ `node_modules` của nó (junction) về `node_modules` của repo. Turbopack build trong worktree tạo các link `.next/node_modules/{mongodb,mongoose,keyv,rimraf}-<hash>` trỏ thẳng vào `node_modules/.pnpm/...`. Khi chạy `git worktree remove --force`, git đi theo các link đó và **xoá ruột 4 package** `mongodb@6.21.0`, `mongoose@9.7.0`, `keyv@4.5.4`, `rimraf@2.7.1` trong `node_modules/.pnpm`. Đã khôi phục bằng `pnpm install --frozen-lockfile --offline` (relink 4 package từ store `D:\.pnpm-store\v10`, không tải gì, `pnpm-lock.yaml`/`package.json` không đổi). Đã kiểm lại: không còn thư mục package rỗng nào, `require('mongodb')` chạy được. Worktree đã gỡ (`git worktree list` chỉ còn repo chính), bản copy env trong worktree đã xoá. Bài học: trước khi xoá một worktree đã build bằng Turbopack, phải xoá `.next/node_modules` trước (hoặc không dùng junction).
-
-## Ghi chú khác
-- `tsconfig.tsbuildinfo` (M) là file sinh tự động, không nên commit cùng tính năng.
-- Script đọc dùng cho QA (chỉ đọc): `C:\Users\admin\AppData\Local\Temp\claude\s\189866109102\scratchpad\qa_checks_ro.mjs`, `...\qa_send_proj_ro.mjs`.
+## Gửi team
+Không `SendMessage` cho backend/frontend: không có finding chặn; F1–F5 để leader quyết có làm tiếp không (tránh mở rộng phạm vi chưa yêu cầu).

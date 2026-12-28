@@ -12,6 +12,7 @@ import {
   type MeraColumn,
   type MeraOrderItem,
   type MeraOrderSummary,
+  type MeraReshipOrder,
   type MeraUpdateRequest,
   type MeraUpdateResponse,
   type ResolveMeraOrderResponse,
@@ -241,7 +242,70 @@ function mapOrder(raw: unknown, fieldKeys: string[]): MeraOrderSummary {
     version: asNumber(getPath(raw, "version")) ?? 0,
     customerName: firstString(raw, ["customer.name"]),
     values: buildValues(raw, fieldKeys, "note"),
+    // Reship linkage do Mera tự quản (omitempty) → đơn gốc thiếu hết → 0/"" theo contract.
+    // Payload cũ thiếu reship_seq nhưng order_id dạng `<gốc>-<n>`: resolve tự ghi đè reshipSeq
+    // bằng số đuôi (mapOrder không biết đơn gốc nên không tự suy ra ở đây).
+    reshipSeq: asNumber(getPath(raw, "reship_seq")) ?? 0,
+    reshipRoot: firstString(raw, ["reship_root"]),
+    reshipOf: firstString(raw, ["reship_of"]),
+    reshipReason: firstString(raw, ["reship_reason"]),
   };
+}
+
+// ---- Nhận diện đơn ĐẨY LẠI (reship) ----
+
+/** Escape ký tự đặc biệt regex — prefix order_id có thể chứa ký tự lạ (vd `#`, `.`, `+`). */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Số đuôi reship nếu `orderId` có dạng `<rootId>-<1..4 chữ số>` (quy ước ShipFamilyKey của Mera:
+ * seq ≤ 4 chữ số), ngược lại null. Neo `^…$` để `DANA-123-1-5233` (item_key) không bị nhận nhầm.
+ */
+function reshipSuffixSeq(orderId: string, rootId: string): number | null {
+  if (!orderId || !rootId) return null;
+  const m = new RegExp(`^${escapeRegExp(rootId)}-(\\d{1,4})$`).exec(orderId);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * `o` có phải reship của đơn gốc `rootId`? Ưu tiên field hệ thống `reship_root` (đúng cả với
+ * reship-của-reship vì Mera luôn đánh theo root). Chỉ khi payload thiếu `reship_root` (dữ liệu cũ)
+ * mới fallback regex trên order_id.
+ */
+function isReshipOf(o: unknown, rootId: string): boolean {
+  const orderId = firstString(o, ["order_id"]);
+  if (!orderId || orderId === rootId) return false;
+  const root = firstString(o, ["reship_root"]);
+  if (root) return root === rootId;
+  return reshipSuffixSeq(orderId, rootId) !== null;
+}
+
+/**
+ * order_id đơn gốc mà `o` thuộc về: `reship_root` nếu có; không thì bỏ đuôi `-<1..4 số>`
+ * (chỉ khi khớp); còn lại = chính order_id (tức `o` không phải reship). Dùng khi KHÔNG thấy đơn gốc.
+ */
+function rootIdOf(o: unknown): string {
+  const root = firstString(o, ["reship_root"]);
+  if (root) return root;
+  const orderId = firstString(o, ["order_id"]);
+  const m = /^(.+)-\d{1,4}$/.exec(orderId);
+  return m ? m[1] : orderId;
+}
+
+/** Thứ tự đẩy lại: `reship_seq` nếu > 0, else số đuôi order_id theo `rootId`, else 0. */
+function seqOf(o: unknown, rootId: string): number {
+  const seq = asNumber(getPath(o, "reship_seq"));
+  if (seq !== undefined && seq > 0) return seq;
+  return reshipSuffixSeq(firstString(o, ["order_id"]), rootId) ?? 0;
+}
+
+/** Sort reship theo seq tăng, hoà → created_at tăng (không mutate mảng gốc). */
+function sortReships(list: unknown[], rootId: string): unknown[] {
+  return [...list].sort(
+    (a, b) => seqOf(a, rootId) - seqOf(b, rootId) || createdAtMs(a) - createdAtMs(b),
+  );
 }
 
 // ---- Cấu hình cột động (Order Table Columns) ----
@@ -334,6 +398,7 @@ async function fetchMeraColumns(projectId: string, actorEmail: string): Promise<
  * - Thiếu env → reason "not_configured" (SOFT, KHÔNG throw): flow Sheet vẫn chạy bình thường.
  * - Có env: GET /orders?q=<receiptId> rồi lọc phía dora-1 vì `q` là full-text (có thể lẫn đơn khác).
  * VÒNG 2: sau khi chọn đơn → fetch columns theo project + resolve `values` đúng cột hiển thị.
+ * Kèm `reships`: các đơn ĐẨY LẠI (`<gốc>-<seq>`) của đơn gốc, cùng 1 lần gọi `q` (xem contract 1c/1d).
  */
 export async function resolveMeraOrder(opts: {
   storeName: string;
@@ -341,7 +406,9 @@ export async function resolveMeraOrder(opts: {
   actorEmail: string;
 }): Promise<ResolveMeraOrderResponse> {
   // Soft path: chưa cấu hình Mera → không coi là lỗi, chỉ báo lý do để UI hiển thị nhẹ.
-  if (!meraConfig()) return { order: null, items: [], columns: [], reason: "not_configured" };
+  if (!meraConfig()) {
+    return { order: null, items: [], columns: [], reason: "not_configured", reships: [] };
+  }
 
   const receipt = String(opts.receiptId);
   const { data } = await meraFetch(
@@ -349,44 +416,82 @@ export async function resolveMeraOrder(opts: {
     { actorEmail: opts.actorEmail },
   );
 
-  // Lọc đúng đơn theo order_id: kết thúc "-<receiptId>" (prefix store, vd DAV-3999799511)
-  // hoặc trùng nguyên receiptId. Loại đơn đã soft-delete.
-  const rawOrders = asArray(getPath(data, "orders")).filter((o) => {
-    if (getPath(o, "is_deleted") === true) return false;
-    const orderId = firstString(o, ["order_id"]);
-    return orderId.endsWith(`-${receipt}`) || orderId === receipt;
-  });
+  // Toàn bộ KQ full-text (đã loại soft-delete). `q` trả CẢ đơn gốc lẫn đơn đẩy lại
+  // (`<gốc>-<seq>`) trong cùng 1 lần gọi → không cần round-trip riêng cho reship.
+  const allOrders = asArray(getPath(data, "orders")).filter((o) => getPath(o, "is_deleted") !== true);
 
-  if (rawOrders.length === 0) return { order: null, items: [], columns: [], reason: "not_found" };
+  // order_id khớp receipt: kết thúc "-<receiptId>" (prefix store, vd DAV-3999799511) hoặc trùng nguyên.
+  // Reship `…-<receipt>-1` KHÔNG khớp ở đây → không bao giờ bị chọn làm đơn gốc.
+  const matchesReceipt = (orderId: string) => orderId.endsWith(`-${receipt}`) || orderId === receipt;
 
   // Nhiều KQ → thu hẹp theo store (chuẩn hoá như resolve Sheet). Chỉ áp khi còn >=1 để
   // không "lọc mất" đơn khi tên store trên Mera lệch với tên gửi từ Etsy.
-  let candidates = rawOrders;
-  if (candidates.length > 1 && opts.storeName.trim()) {
+  const narrowByStore = (list: unknown[]): unknown[] => {
+    if (list.length <= 1 || !opts.storeName.trim()) return list;
     const store = normalizeStore(opts.storeName);
-    const byStore = candidates.filter((o) => normalizeStore(firstString(o, ["store"])) === store);
-    if (byStore.length > 0) candidates = byStore;
+    const byStore = list.filter((o) => normalizeStore(firstString(o, ["store"])) === store);
+    return byStore.length > 0 ? byStore : list;
+  };
+  // Còn nhiều → lấy đơn mới nhất theo created_at.
+  const pickLatest = (list: unknown[]): unknown =>
+    list.reduce((a, b) => (createdAtMs(b) > createdAtMs(a) ? b : a));
+
+  // Đơn có reship_root KHÔNG bao giờ là đơn gốc — chặn ca receipt ngắn (vd "1") khớp nhầm
+  // đuôi seq của reship `…-1` qua endsWith (receipt Etsy thật 10 số nên chỉ là chốt an toàn).
+  const rawOrders = allOrders.filter(
+    (o) => !firstString(o, ["reship_root"]) && matchesReceipt(firstString(o, ["order_id"])),
+  );
+
+  let primary: unknown;
+  let rootId: string;
+  let reshipRaws: unknown[];
+  if (rawOrders.length > 0) {
+    // Ca thường: có đơn gốc → chọn như cũ, rồi gom reship theo reship_root (fallback regex).
+    // KHÔNG lọc store cho reship: Mera copy store của gốc khi đẩy lại.
+    primary = pickLatest(narrowByStore(rawOrders));
+    rootId = firstString(primary, ["order_id"]);
+    reshipRaws = sortReships(allOrders.filter((o) => isReshipOf(o, rootId)), rootId);
+  } else {
+    // Không thấy đơn gốc (vd gốc đã soft-delete) nhưng có thể còn reship "mồ côi" → vẫn hiển thị:
+    // reship seq nhỏ nhất làm `order` để consumer gate `order !== null` không phải đổi (contract 1d).
+    const orphans = allOrders.filter((o) => {
+      const root = rootIdOf(o);
+      return root !== firstString(o, ["order_id"]) && matchesReceipt(root);
+    });
+    if (orphans.length === 0) {
+      return { order: null, items: [], columns: [], reason: "not_found", reships: [] };
+    }
+    // Nhiều root khác nhau (hiếm) → chọn root của reship mới nhất (sau khi thu hẹp store);
+    // giữ MỌI reship cùng root đó (không lọc store lần nữa).
+    rootId = rootIdOf(pickLatest(narrowByStore(orphans)));
+    const family = sortReships(orphans.filter((o) => rootIdOf(o) === rootId), rootId);
+    primary = family[0];
+    reshipRaws = family.slice(1);
   }
 
-  // Còn nhiều → lấy đơn mới nhất theo created_at.
-  const chosen = candidates.reduce((a, b) => (createdAtMs(b) > createdAtMs(a) ? b : a));
-
-  // projectId/orderId đọc TRƯỚC từ payload thô; mapOrder cũng đọc lại (rẻ, giữ tách bạch).
-  const projectId = firstString(chosen, ["project_id", "projectId", "project.id"]);
-  const chosenOrderId = firstString(chosen, ["order_id"]);
+  // projectId đọc TRƯỚC từ payload thô; mapOrder cũng đọc lại (rẻ, giữ tách bạch).
+  const projectId = firstString(primary, ["project_id", "projectId", "project.id"]);
 
   // items lấy từ include_items; nếu rỗng (đơn cũ / API không kèm) → fallback gọi items riêng.
-  // Columns và items-fallback ĐỘC LẬP nhau → chạy song song (trước đây nối tiếp 2 round-trip).
-  const inlineItems = asArray(getPath(chosen, "items"));
-  const [columns, fallbackItems] = await Promise.all([
+  const fetchRawItems = async (o: unknown): Promise<unknown[]> => {
+    const inline = asArray(getPath(o, "items"));
+    if (inline.length > 0) return inline;
+    const orderId = firstString(o, ["order_id"]);
+    if (!orderId) return [];
+    const r = await meraFetch(`/api/v2/orders/${encodeURIComponent(orderId)}/items`, {
+      actorEmail: opts.actorEmail,
+    });
+    return asArray(getPath(r.data, "items"));
+  };
+
+  // Columns + items (gốc và từng reship) ĐỘC LẬP nhau → gom 1 Promise.all, không nối tiếp.
+  // Đơn primary giữ hành vi cũ (lỗi mạng ném MeraApiError). Lỗi items của RESHIP không được
+  // kéo sập resolve → reship vẫn hiện với items rỗng.
+  const [columns, rawItems, reshipItems] = await Promise.all([
     fetchMeraColumns(projectId, opts.actorEmail),
-    inlineItems.length === 0 && chosenOrderId
-      ? meraFetch(`/api/v2/orders/${encodeURIComponent(chosenOrderId)}/items`, {
-          actorEmail: opts.actorEmail,
-        }).then((r) => asArray(getPath(r.data, "items")))
-      : Promise.resolve([] as unknown[]),
+    fetchRawItems(primary),
+    Promise.all(reshipRaws.map((r) => fetchRawItems(r).catch(() => [] as unknown[]))),
   ]);
-  const rawItems = inlineItems.length > 0 ? inlineItems : fallbackItems;
 
   // Tách fieldKey theo scope. Item-scope union với bộ field của form cố định (panel dora-1
   // hiển thị form như Sheet) để `values` luôn đủ field bất kể cấu hình cột admin.
@@ -404,9 +509,23 @@ export async function resolveMeraOrder(opts: {
     ]),
   ];
 
-  const order = mapOrder(chosen, orderFieldKeys);
+  // reshipSeq ghi đè bằng seqOf: payload cũ thiếu reship_seq vẫn ra đúng số đuôi (badge/sort không ra 0).
+  // Đơn gốc thật → seqOf = 0 (không có reship_seq, order_id không có đuôi theo chính nó).
+  const order: MeraOrderSummary = { ...mapOrder(primary, orderFieldKeys), reshipSeq: seqOf(primary, rootId) };
 
-  return { order, items: rawItems.map((it) => mapItem(it, itemFieldKeys)), columns, reason: null };
+  // Reship dùng CHUNG bộ fieldKey với đơn primary (cùng project) → panel render cùng layout.
+  const reships: MeraReshipOrder[] = reshipRaws.map((r, i) => ({
+    order: { ...mapOrder(r, orderFieldKeys), reshipSeq: seqOf(r, rootId) },
+    items: (reshipItems[i] ?? []).map((it) => mapItem(it, itemFieldKeys)),
+  }));
+
+  return {
+    order,
+    items: rawItems.map((it) => mapItem(it, itemFieldKeys)),
+    columns,
+    reason: null,
+    reships,
+  };
 }
 
 /**
