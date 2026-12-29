@@ -1,55 +1,39 @@
-# 02 — Backend: Shop inactive
+# 02 — Backend: Mera resolve trả ĐƠN ĐẨY LẠI (reship)
 
-Contract: `_workspace/01_architect_contract.md` + `lib/types/shop-settings.ts` (KHÔNG đổi type). DB: `meta_local`.
+File duy nhất sửa: `lib/services/mera-order.ts`. Route/hook/type không đổi (type đã có sẵn trong `lib/types/mera.ts`).
 
-## File thay đổi
+## Endpoint (không đổi)
+`GET /api/mera/resolve?store=<store>&receiptId=<receipt>` → `ResolveMeraOrderResponse` (nguyên khối `NextResponse.json`).
+Nguồn: Mera fulfill API (không Mongo). Gọi: 1x `GET /api/v2/orders?q=<receipt>&include_items=true&page_size=50`,
+`GET /api/v1/projects/:projectId/order-table-columns` (cache 5'), fallback `GET /api/v2/orders/:orderId/items` khi item inline rỗng.
 
-| File | Thay đổi |
-|---|---|
-| `lib/db/collections.ts` | + `getShopSettingsCollection(): Promise<Collection<ShopSettingDoc>>` → `getDb()` + `"shop_settings"` (sau `getUserPreferencesCollection`). |
-| `lib/db/indexes.ts` | + `SHOP_SETTING_INDEXES` (`{shopUserId:1}`, `uq_shop_user_id`, unique) + `createIndexes(db, "shop_settings", …)` cuối `ensureIndexes`. Index tạo lazy lúc `getDb()` lần đầu của process — KHÔNG chạy tay trên DB. |
-| `lib/services/shop-settings.ts` (mới) | `getInactiveShopUserIds`, `getInactiveShopConversationIds`, `invalidateShopSettingsCache`, `listShopSettings`, `setShopActive`. |
-| `app/api/shop-settings/route.ts` (mới) | `GET`. |
-| `app/api/shop-settings/[userId]/route.ts` (mới) | `PATCH`. |
-| `app/api/shops/route.ts` | `GET(req)`; `?activeOnly=1` lọc shop inactive. |
-| `lib/services/analytics.ts` | A0–A8 (chỉ Edit cục bộ; diff `UNREAD_PER_BUCKET` của user còn nguyên). |
-| `lib/services/conversation-read.ts` | I1. |
-| `lib/services/tag.ts` | I2. |
+## Thay đổi
+- **B1 `mapOrder`**: thêm `reshipSeq` (`reship_seq` ?? 0), `reshipRoot`, `reshipOf`, `reshipReason` ("" khi thiếu).
+- **B2**: mọi return (`not_configured`, `not_found`, có đơn) đều có `reships` (`[]` khi không có).
+- **B3 nhận diện** (helper thuần): `escapeRegExp`, `reshipSuffixSeq(orderId, rootId)` (regex `^<root>-(\d{1,4})$`),
+  `isReshipOf` (ưu tiên `reship_root`, chỉ fallback regex khi thiếu), `rootIdOf`, `seqOf`, `sortReships` (seq tăng, hoà → created_at tăng).
+  - Có gốc: chọn gốc như cũ (store narrow + mới nhất), `reships` = mọi đơn `isReshipOf(o, rootId)` — KHÔNG lọc store.
+  - Không thấy gốc: gom reship mồ côi theo `rootIdOf(o)` khớp receipt → seq nhỏ nhất thành `order`, còn lại vào `reships` (contract 1d).
+  - `order.reshipSeq` và `reships[i].order.reshipSeq` ghi đè bằng `seqOf` (payload cũ thiếu `reship_seq` vẫn ra số đuôi).
+  - **Chốt thêm (lệch nhỏ so với "roots như cũ")**: đơn có `reship_root` không bao giờ là ứng viên gốc. Lý do: receipt ngắn
+    (vd `q=1`) khớp nhầm `…-1` qua `endsWith` — đã tái hiện trên prod (trả `DAC-4252546312-1` làm order). Receipt Etsy thật
+    10 số nên không ảnh hưởng luồng thật; chỉ đảm bảo QA điểm 4.
+- **B4**: `Promise.all([columns, items gốc, Promise.all(items từng reship .catch(() => []))])`. Lỗi items gốc giữ hành vi cũ (ném MeraApiError).
+- **B5**: reship dùng chung `orderFieldKeys`/`itemFieldKeys` của đơn primary.
+- **B6**: không đụng `getMeraOrderStatuses`, `updateMeraOrder`, `patchItem`, `patchOrder`.
 
-## Service `lib/services/shop-settings.ts`
+## Shape thật (prod, receipt 4187445530)
+```
+order:   { orderId: "DANA-4187445530", reshipSeq: 0, reshipRoot: "", reshipReason: "", ... }
+items:   ["DANA-4187445530-5233437362"]
+reships: [{ order: { orderId: "DANA-4187445530-1", reshipSeq: 1, reshipRoot: "DANA-4187445530",
+                     reshipOf: "DANA-4187445530", reshipReason: "lỗi thiết kế", version: 1 },
+            items: ["DANA-4187445530-1-5233437362"] (status TRACKING) }]
+```
+Receipt không reship (4295549539) → `order DAC-4295549539`, `reships: []`. Receipt không tồn tại → `not_found`, `reships: []`.
 
-- `getInactiveShopUserIds(): Promise<number[]>` — `shop_settings.find({active:false}, {projection:{shopUserId:1}})`, giữ safe-int > 0, dedupe. Cache module-level TTL `INACTIVE_SHOPS_CACHE_TTL_MS` (30s) + gộp in-flight. Fail-open: lỗi ⇒ `console.warn`, trả cache cũ hoặc `[]`.
-- `getInactiveShopConversationIds(): Promise<number[]>` — inactive rỗng ⇒ `[]` (không query). Ngược lại `conversations.distinct("etsy.conversation_id", {"user_data.user_id": {$in: inactive}})`, giữ số hữu hạn. Cache TTL như trên, khoá theo danh sách inactive đã sort (danh sách đổi ⇒ tính lại). Fail-open.
-- `invalidateShopSettingsCache(): void` — xoá cả 2 cache + in-flight; tăng `cacheGeneration` để promise đang bay (khởi tạo trước invalidate) không ghi đè cache bằng dữ liệu cũ.
-- `listShopSettings(): Promise<ShopSettingDTO[]>` — `Promise.all([getShops(), shop_settings.find({}, projection shopUserId/shopName/active/updated_by/updated_at)])`; hợp theo userId (shop trong getShops trước, rồi doc còn lại với avatar `""`, online `false`, tên từ doc). Sort online trước rồi `shopName.localeCompare`. `getShops()` lỗi ⇒ throw (route trả 500) — không trả list thiếu.
-- `setShopActive(userId, active, email): Promise<ShopSettingDTO>` — guard userId/active (400 qua `.status`). `shopName` = item getShops (`getShops().catch(() => [])`) → `resolveShopNameByUserId` → không có thì giữ tên cũ. `findOneAndUpdate({shopUserId}, {$set:{active, updated_by, updated_at, shopName?}, $setOnInsert:{shopUserId, created_at, shopName:""?}}, {upsert, returnDocument:"after"})`; dính E11000 (2 upsert đồng thời) ⇒ thử lại 1 lần. Sau ghi `invalidateShopSettingsCache()`. DTO dựng như 1 dòng GET.
-
-## Endpoint thực tế
-
-| Endpoint | Auth | Request | Response 200 | Lỗi |
-|---|---|---|---|---|
-| `GET /api/shop-settings` | `requireEmail` | — | `ShopSettingsListResponse` `{ shops: ShopSettingDTO[] }` | 401 `{error:"unauthenticated"}`; 500 `{error}` |
-| `PATCH /api/shop-settings/:userId` | `requireEmail` | body `{ active: boolean }` | `ShopSettingPatchResponse` `{ shop: ShopSettingDTO }` | 401; 400 `{error:"userId không hợp lệ"}` (không khớp `/^\d+$/`, không safe-int, ≤0); 400 `{error:"Body JSON không hợp lệ"}`; 400 `{error:"active phải là boolean"}`; 500 |
-| `GET /api/shops` | (như cũ, không auth) | — | `{ shops: ShopItem[] }` y nguyên | 500 |
-| `GET /api/shops?activeOnly=1` | (như cũ) | — | `{ shops: ShopItem[] }` bỏ `userId ∈ getInactiveShopUserIds()` | 500 |
-
-## Điểm lọc
-
-| # | Hàm | Query thực tế |
-|---|---|---|
-| A0 | `AnalyticsOpts` | + `excludeShopIds?: number[]` |
-| A1 | `withInactiveExcluded(opts)` | `{...opts, excludeShopIds: await getInactiveShopUserIds()}` |
-| A2 | `buildBaseMatch` | `user_data.user_id: { $in?: shopIds, $nin?: excludeShopIds }` — chỉ set khi có khoá |
-| A3/A4/A5/A6 | `getMessageOverview` / `getShopAnalytics` / `getTagsOverview` / `getCompletedConversations` | đầu hàm `opts = await withInactiveExcluded(opts)` |
-| A7 | `getAgentPerformance` | `ex = getInactiveShopConversationIds(); if (ex.length) match.conversation_id = {$nin: ex}` |
-| A8 | `getAiEffectiveness` | `match.shopId = { $in?: shopIds, $nin?: inactive }` — chỉ set khi có khoá |
-| I1 | `getConversations` | sau khối lọc shop: `clauses.push({"user_data.user_id": {$nin: inactive}})` nếu có (áp cả `filter` + `filterNoCursor`) |
-| I2 | `getTagStats` | `match["user_data.user_id"] = { $in?: shopIds, $nin?: inactive }` — chỉ set khi có khoá |
-
-## Lệch contract
-
-- Không lệch shape. Khác nhỏ về cách hiện thực: PATCH dùng `findOneAndUpdate` (upsert, `returnDocument:"after"`) thay cho `updateOne` + đọc lại — cùng update document, bớt 1 round-trip. Thông báo JSON hỏng: `"Body JSON không hợp lệ"` (contract không chốt chữ).
-
-## Kiểm tra
-
-`npx tsc --noEmit -p .` — sạch (0 lỗi). Repo không có `eslint.config.*` nên không chạy lint được.
+## Kiểm
+- `npx tsc --noEmit -p .`: sạch.
+- Chạy service thật (transpile ra scratchpad, fetch bị chặn mọi method ≠ GET) với prod: đúng như trên.
+- Mô phỏng trên dữ liệu prod (sửa response trong bộ nhớ): gốc bị xoá → `order = DANA-4187445530-1` (seq 1), `reships []`;
+  payload cũ thiếu `reship_*` → regex vẫn ra seq 1; reship không có item inline → fallback GET items đúng.

@@ -103,6 +103,27 @@ export interface MeraOrderSummary {
    * `pricing.total`). Server chỉ điền fieldKey của cột order-scope đang hiển thị (+ luôn có `note`).
    */
   values: Record<string, string>;
+  // ---- Reship linkage (SYSTEM-managed trên Mera, KHÔNG patch được — chỉ đọc). ----
+  // Đơn gốc: reshipSeq = 0, 3 string còn lại "". mapOrder LUÔN điền (không optional) → mọi chỗ
+  // dùng mapOrder (resolve, update response, conflict latest) đều có đủ field.
+  /** `reship_seq` — thứ tự đẩy lại (1-based). 0 = KHÔNG phải đơn đẩy lại. */
+  reshipSeq: number;
+  /** `reship_root` — order_id đơn GỐC của khách. "" nếu không phải reship. */
+  reshipRoot: string;
+  /** `reship_of` — order_id đơn được copy trực tiếp (có thể là reship trước). "" nếu không phải reship. */
+  reshipOf: string;
+  /** `reship_reason` — lý do đẩy lại. "" nếu không có. */
+  reshipReason: string;
+}
+
+/**
+ * 1 ĐƠN ĐẨY LẠI (reship) của đơn gốc: order_id `<gốc>-<seq>`, item_key `<gốc>-<seq>-<line_item_id>`.
+ * `order.reshipSeq >= 1`. `items` resolve cùng bộ fieldKey với items đơn gốc. PATCH item/order của
+ * reship phải dùng `order.orderId` + `order.version` CỦA RESHIP (không phải của đơn gốc).
+ */
+export interface MeraReshipOrder {
+  order: MeraOrderSummary;
+  items: MeraOrderItem[];
 }
 
 /** Lý do resolve không có kết quả (soft, để UI hiển thị thông điệp phù hợp). */
@@ -110,10 +131,13 @@ export type MeraResolveReason = "not_found" | "not_configured" | null;
 
 /**
  * Kết quả resolve 1 đơn trên Mera.
- * - `order === null && reason === "not_found"`: không có đơn khớp trên Mera.
+ * - `order === null && reason === "not_found"`: không có đơn khớp trên Mera (`reships` = []).
  * - `reason === "not_configured"`: thiếu env MERA_* (soft, KHÔNG throw) → flow Sheet vẫn chạy.
  * - `order !== null && reason === null`: có đơn; `items` là danh sách item; `columns` là cấu hình
  *   cột đã chuẩn hoá (fallback MERA_DEFAULT_COLUMNS khi project chưa cấu hình / rỗng).
+ * - `order` = ĐƠN GỐC (reshipSeq 0). NGOẠI LỆ duy nhất: không tìm thấy đơn gốc (vd đã soft-delete)
+ *   nhưng còn reship → `order` = reship có seq NHỎ NHẤT (khi đó `order.reshipSeq >= 1`), `reships` =
+ *   các reship còn lại. Nhờ vậy consumer gate theo `order !== null` không phải đổi.
  */
 export interface ResolveMeraOrderResponse {
   order: MeraOrderSummary | null;
@@ -121,6 +145,12 @@ export interface ResolveMeraOrderResponse {
   /** Cột đã lọc visible + sort position + editable final. `[]` khi order === null. */
   columns: MeraColumn[];
   reason: MeraResolveReason;
+  /**
+   * Các đơn ĐẨY LẠI của `order` (cùng reship_root), KHÔNG gồm chính `order`. Đã loại is_deleted,
+   * sort `order.reshipSeq` tăng dần (hoà → created_at tăng dần). LUÔN là mảng (`[]` khi không có
+   * reship / order null / not_configured) — FE vẫn nên đọc `?? []` phòng response cache cũ.
+   */
+  reships: MeraReshipOrder[];
 }
 
 // ---- Update contract (POST /api/mera/update) ----

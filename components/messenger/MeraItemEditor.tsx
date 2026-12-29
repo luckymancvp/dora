@@ -18,6 +18,7 @@ import {
   MERA_STATUS_OPTIONS,
   type MeraOrderItem,
   type MeraOrderSummary,
+  type MeraReshipOrder,
   type MeraUpdateRequest,
 } from "@/lib/types/mera";
 import { CopyCode, FieldInput } from "@/components/messenger/field-editors";
@@ -349,6 +350,85 @@ function MeraItemMatchEditor({
   );
 }
 
+/** Badge "ĐẨY LẠI #seq" — màu warning để tách khỏi badge "Mera" (primary). */
+function ReshipBadge({ seq }: { seq: number }) {
+  return (
+    <span className="shrink-0 rounded-full bg-warning/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-warning-foreground">
+      Đẩy lại #{seq}
+    </span>
+  );
+}
+
+/**
+ * 1 ĐƠN ĐẨY LẠI (reship) của đơn gốc — header (badge + order_id + nút sửa field đơn), lý do,
+ * rồi danh sách item. Item/dialog đều gửi `orderId`/`version` CỦA RESHIP (không phải đơn gốc)
+ * để PATCH + auto-split đúng đơn. Tách component để mỗi reship có state dialog riêng.
+ */
+function MeraReshipBlock({
+  reship,
+  statusOptions,
+  onSaved,
+}: {
+  reship: MeraReshipOrder;
+  statusOptions: string[];
+  onSaved: () => void;
+}) {
+  const { order, items } = reship;
+  const [dialogOpen, setDialogOpen] = useState(false);
+
+  return (
+    <div className="flex flex-col gap-2 rounded-xl border border-dashed border-warning/50 p-2">
+      <div className="flex items-center gap-2">
+        <ReshipBadge seq={order.reshipSeq} />
+        <CopyCode value={order.orderId} className="flex-1 break-all text-xs font-bold text-foreground" />
+        <button
+          onClick={() => setDialogOpen(true)}
+          aria-label="Sửa toàn bộ field đơn đẩy lại"
+          title="Sửa toàn bộ field đơn đẩy lại (customer, pricing, note…)"
+          className="shrink-0 text-muted-foreground hover:text-primary"
+        >
+          <Maximize2 className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {order.reshipReason ? (
+        <p className="text-xs text-muted-foreground">Lý do: {order.reshipReason}</p>
+      ) : null}
+
+      {items.map((it) => (
+        // order = đơn ĐẨY LẠI (không phải đơn gốc); key gồm version item → remount sau lưu/conflict.
+        <MeraItemMatchEditor
+          key={`${it.itemKey}-${it.version}`}
+          item={it}
+          order={order}
+          statusOptions={statusOptions}
+          onSaved={onSaved}
+        />
+      ))}
+      {items.length === 0 ? (
+        <p className="text-xs text-muted-foreground">Đơn đẩy lại không có item nào.</p>
+      ) : null}
+
+      {dialogOpen ? (
+        <MeraFieldsDialog
+          title={order.orderId}
+          subtitle={`Mera · đơn đẩy lại #${order.reshipSeq}`}
+          fields={MERA_ORDER_ALL_FIELDS}
+          values={order.values}
+          editableKeys={MERA_EDITABLE_ORDER_FIELD_KEYS}
+          buildRequest={(updates) => ({
+            updates,
+            orderId: order.orderId,
+            orderVersion: order.version,
+          })}
+          statusOptions={statusOptions}
+          onClose={() => setDialogOpen(false)}
+          onSaved={onSaved}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /** Card cập nhật Mera cho 1 ĐƠN (receipt) — liệt kê tất cả item của đơn, form như panel Sheet. */
 export function MeraReceiptEditor({
   store,
@@ -363,6 +443,8 @@ export function MeraReceiptEditor({
   const order = resolve.data?.order ?? null;
   const items = resolve.data?.items ?? [];
   const reason = resolve.data?.reason ?? null;
+  // Đơn đẩy lại (reship) của đơn gốc — `?? []` phòng response cache cũ trong lúc deploy.
+  const reships = resolve.data?.reships ?? [];
 
   // Status là CẤU HÌNH trên Mera (sửa được từ UI Mera) → fetch động, fallback hardcode.
   const statusesQuery = useMeraStatuses(open);
@@ -373,6 +455,13 @@ export function MeraReceiptEditor({
   const orderCode = order?.orderId || `#${receiptId}`;
   const busy = resolve.isFetching;
   const [orderDialogOpen, setOrderDialogOpen] = useState(false);
+  // "N dòng" (chỉ đếm item đơn gốc, như cũ khi > 1) · "M đẩy lại".
+  const countLabel = [
+    items.length > 1 ? `${items.length} dòng` : null,
+    reships.length > 0 ? `${reships.length} đẩy lại` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <div className="rounded-2xl border border-border bg-card">
@@ -388,9 +477,11 @@ export function MeraReceiptEditor({
         <span className="shrink-0 rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-primary">
           Mera
         </span>
+        {/* Không thấy đơn gốc → `order` là reship seq nhỏ nhất: gắn badge để không nhầm là đơn gốc. */}
+        {order && order.reshipSeq > 0 ? <ReshipBadge seq={order.reshipSeq} /> : null}
         <CopyCode value={orderCode} className="flex-1 break-all text-xs font-bold text-foreground" />
-        {open && items.length > 1 ? (
-          <span className="shrink-0 text-[11px] text-muted-foreground">{items.length} dòng</span>
+        {open && countLabel ? (
+          <span className="shrink-0 text-[11px] text-muted-foreground">{countLabel}</span>
         ) : null}
         {order ? (
           <button
@@ -446,6 +537,14 @@ export function MeraReceiptEditor({
               {items.length === 0 ? (
                 <p className="text-xs text-muted-foreground">Đơn không có item nào.</p>
               ) : null}
+              {reships.map((r) => (
+                <MeraReshipBlock
+                  key={`reship:${r.order.orderId}`}
+                  reship={r}
+                  statusOptions={statusOptions}
+                  onSaved={() => resolve.refetch()}
+                />
+              ))}
             </div>
           )}
         </div>

@@ -1,52 +1,32 @@
-# 03 — Frontend: Shop inactive
+# 03 — Frontend: Mera panel hiển thị ĐƠN ĐẨY LẠI (reship)
 
-Ngày: 2026-12-21 · Contract: `_workspace/01_architect_contract.md` §4 (F1–F3) · Type: `lib/types/shop-settings.ts` (không đổi).
+File sửa duy nhất: `components/messenger/MeraItemEditor.tsx`. Hook `lib/hooks/useMera.ts` KHÔNG đổi.
 
-## File
+## Hook / queryKey / type
+- `useResolveMeraOrder` · queryKey `["mera-order", receiptId]` · cast `ResolveMeraOrderResponse` (không đổi).
+- Type mới tiêu thụ: `MeraReshipOrder` (import type từ `@/lib/types/mera`).
 
-| File | Thay đổi |
-|---|---|
-| `lib/hooks/useShopSettings.ts` (mới) | `useShopSettings()`, `useSetShopActive()` |
-| `lib/hooks/useShops.ts` | thêm `useActiveShops()`; `useShops()` giữ nguyên |
-| `components/messenger/ShopFilter.tsx` | `useShops()` → `useActiveShops()` (chỉ import + 1 dòng) |
-| `components/settings/ShopSettingsManager.tsx` (mới) | khu "Shop" trên trang Cài đặt |
-| `app/settings/page.tsx` | import + `<ShopSettingsManager />` sau `<OrderStatusManager />` |
+## Thay đổi
+- F1 `MeraReceiptEditor`: `const reships = resolve.data?.reships ?? [];`
+- F2 header: `countLabel` = ["N dòng" khi items.length > 1, "M đẩy lại" khi reships.length > 0].join(" · ").
+  Edge 1d: `order.reshipSeq > 0` → `ReshipBadge` ("ĐẨY LẠI #seq") trước `CopyCode orderCode`.
+- F3 component con `MeraReshipBlock` (state dialog riêng), render sau danh sách item gốc + dòng
+  "Đơn không có item nào." (nên vẫn hiện khi đơn gốc 0 item). Key `${r.order.orderId}-${r.order.version}`,
+  không sort lại. Gồm: `ReshipBadge` + `CopyCode r.order.orderId` + nút ⤢ mở `MeraFieldsDialog` order-scope
+  (title orderId, subtitle `Mera · đơn đẩy lại #seq`, MERA_ORDER_ALL_FIELDS, MERA_EDITABLE_ORDER_FIELD_KEYS,
+  buildRequest `{updates, orderId: r.order.orderId, orderVersion: r.order.version}`, onSaved refetch);
+  "Lý do: …" khi `reshipReason` khác rỗng; `MeraItemMatchEditor` key `${itemKey}-${version}` với
+  **`order={r.order}`**; rỗng → "Đơn đẩy lại không có item nào."
+- Style: badge reship `bg-warning/15 text-warning-foreground` (badge Mera giữ `bg-primary/10`), khối
+  reship viền `border-dashed border-warning/50`.
+- F4: không toggle, không fetch mới, không đổi `MeraItemMatchEditor` / `MeraFieldsDialog`.
 
-## Hook
+## Field component đọc từ response
+- `data.reships` (`?? []`), `data.order`, `data.items`, `data.reason` (như cũ)
+- `order.reshipSeq` (header edge 1d)
+- `r.order.orderId`, `r.order.version`, `r.order.reshipSeq`, `r.order.reshipReason`, `r.order.values`
+- `r.items[]` → `itemKey`, `version`, `values` (qua MeraItemMatchEditor như item gốc)
 
-| Hook | queryKey | Endpoint | Type cast | Tuỳ chọn |
-|---|---|---|---|---|
-| `useShopSettings` | `["shop-settings"]` | `GET /api/shop-settings` | `jsonFetch<ShopSettingsListResponse>` → `d.shops` (`ShopSettingDTO[]`) | không refetchInterval |
-| `useSetShopActive` | mutation | `PATCH /api/shop-settings/:userId` body `{active}` (`ShopSettingPatchBody`) | `jsonFetch<ShopSettingPatchResponse>` | onSuccess invalidate 5 prefix ↓; không merge cache |
-| `useActiveShops` | `["shops","active"]` | `GET /api/shops?activeOnly=1` | `{ shops: ShopItem[] }` | `refetchInterval 15_000`, `staleTime 10_000` (y `useShops`) |
-
-### Prefix invalidate (đã đối chiếu key thực tế)
-
-| Prefix | Key thực tế bị phủ | Nơi định nghĩa |
-|---|---|---|
-| `["shop-settings"]` | `["shop-settings"]` | `lib/hooks/useShopSettings.ts` |
-| `["analytics"]` | `["analytics","overview",f]`, `["analytics","shops",f]`, `["analytics","agents",f]`, `["analytics","ai-effectiveness",f]`, `["analytics","tags",f]`, `["analytics","completed",f,scope]` | `lib/hooks/useAnalytics.ts:35,43,51,60,69,77` (`completedConversationsKey`, dùng bằng `fetchQuery` ở `components/dashboard/useOpenCompleted.ts:39`) |
-| `["conversations"]` | `["conversations", filters]` (Inbox + `/board`) | `lib/hooks/useConversations.ts:41` |
-| `["tag-stats"]` | `["tag-stats", shopIds]` | `lib/hooks/useTags.ts:77` |
-| `["shops"]` | `["shops"]`, `["shops","active"]` | `lib/hooks/useShops.ts` |
-
-## Field component đọc
-
-- `ShopSettingsManager` (`ShopSettingDTO`): `userId`, `shopName`, `avatar`, `online`, `active`, `updatedBy`, `updatedAt` (2 field cuối chỉ làm tooltip `title` của dòng). Response PATCH: `shop.shopName`, `shop.userId`, `shop.active` (chỉ để toast).
-- `ShopFilter` (`ShopItem`): `userId`, `shopName`, `avatar`, `online` — không đổi.
-
-## UI
-
-- Tiêu đề "Shop" + mô tả đúng chữ contract. Dòng: avatar + `initials` + chấm online (khuôn ShopFilter), `shopName || #userId`, nhãn Active/Inactive, công tắc `<button role="switch" aria-checked>` Tailwind (không thêm dependency). Dòng inactive mờ nhẹ.
-- Pending: chỉ disable + spinner dòng có `mutation.variables.userId === userId && isPending`.
-- Thành công → `toast.success("<tên>: Active|Inactive")`; lỗi → `toast.error("<tên>: <ApiError.message>")` (sonner, đã mount trong `components/providers.tsx`).
-- Query: loading "Đang tải…", lỗi hiện message, rỗng "Chưa có shop nào." (khuôn OrderStatusManager).
-
-## Kiểm tra
-
-- `npx tsc --noEmit -p .` sạch (tại thời điểm chạy, kể cả file backend).
-- Repo không có `eslint.config.*` → không chạy lint.
-
-## Lệch contract
-
-Không có. Type contract đủ cho FE, không cần field mới.
+## Kiểm
+- `npx tsc --noEmit -p .`: chỉ 3 lỗi ở `lib/services/mera-order.ts` (thiếu `reships` ở các return — backend đang sửa). File FE sạch.
+- `npx eslint`: repo không có `eslint.config.*` → không chạy được (không phải lỗi của thay đổi này).
